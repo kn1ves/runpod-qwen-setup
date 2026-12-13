@@ -7,10 +7,11 @@ Everything is idempotent: re-run any step safely. All tunables live in `config.e
 **Agents:** read [`context.md`](./context.md) first. It holds the plan, the pod's state, the gotchas
 and the open items.
 
-> **Status (2026-12-13):** the scripts were written away from the hardware, against the docs *and the
-> server source* of Basalt **v0.7.3** (the release they install). They are syntax-checked and nothing
-> more: the first run on the pod is their first real test. What is verified how is listed in
-> `context.md` §9.
+> **Status (2026-12-13):** first runs on the pod are done through `make shakedown` — all steps passed;
+> two script bugs were found and fixed on the way (`preflight.sh` nounits; `basalt doctor` does not
+> exist in the v0.7.3 release). The server is up on the native profile and OpenCode is pointed at it.
+> What is verified how is listed in [`context.md`](./context.md) §9; still unrun: `stop.sh`,
+> `07-bench.sh`, `needle.py`.
 
 ## Quickstart on a fresh pod
 

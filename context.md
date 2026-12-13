@@ -72,8 +72,13 @@ previous pod].
 
 ## 3. What is running
 
-Nothing yet. After setup, record here: Basalt version, address, the profile in use (native or emu16),
-the context, where the logs are.
+Basalt v0.7.3, **native** profile, up since 2026-12-13 [measured]: `http://127.0.0.1:8080/v1`, model
+id `qwen4-35b-a3b-nvfp4`, ctx 131072, kv int8, ple-io ram, api-key on. tmux session `basalt`; server
+log `~/basalt.log`; engine log `~/.cache/basalt/2b6e2668d86e1b56/engine.log`. Loaded in 7.4 s (cuda0
+19.1 GiB, n-gram table 10.7 GiB in RAM); idle VRAM 21.3/32.6 GiB, RAM anon ~25 GB, pool=26 workers.
+OpenCode's default model (`~/.config/opencode/opencode.json`) is `basalt/qwen4-35b-a3b-nvfp4`: a new
+`opencode` session runs on Qwen, verified by having it create a file and run `cat` in
+`~/repos/scratch` [measured]. Day to day: `make status` / `make restart` / `make logs`.
 
 ## 4. Disk map
 
@@ -87,6 +92,8 @@ the context, where the logs are.
 
 About 36 GB in all; a fresh setup needs >= 50 GB free (`MIN_FREE_SETUP_GB`; preflight enforces).
 Unlike Strata, Basalt writes no prepared copy of the weights.
+Downloaded and verified 2026-12-13 (43 s); after the whole setup: 33 GB used, 78 GB free on
+`/` [measured].
 
 ## 5. Performance
 
@@ -103,7 +110,7 @@ are self-reported [third party].
 | RTX 5060 Ti 16 GB (the video) | ~5,000 | ~189 short prompt; 175 at a 917,504 window; 73 with 800K tokens loaded | video transcript |
 | RTX 5060 Ti 16 GB, PCIe 4.0 x8, Ryzen 7 5700X, 31 GB DDR4 | 8,069–9,503 on 45K–179K-token prompts | 157–165 short prompt; 91–110 with 45K–179K loaded | one GitHub comment |
 | RTX A4000 16 GB on Strata (our previous pod) | not measured | ~105 warm | [measured 2026-12-12] |
-| **This pod, native** | | | |
+| **This pod, native** [measured 2026-12-13, shakedown single runs, 575 W, v0.7.3] | 36,387 on one fresh 28.8K-token prompt (16K/64K fixtures pending `make bench`) | 400 (512-tok story, thinking off) / pending / 478 (short tool turn, effort `high`); drafts accepted 56–72% | shakedown, not `basalt-bench` |
 | **This pod, emu16** | | | |
 
 How to read it: prose is what most of a coding reply feels like; "structured" is JSON and tool
@@ -165,9 +172,9 @@ experts (60% by default) [doc], so the CPU counts.
 3. The release archive needs glibc >= 2.38 and `GLIBCXX_3.4.32`, so Ubuntu 24.04. It does not start
    on 22.04.
 4. Driver R580 or newer; Linux 615 builds before 615.71.09 make replies loop endlessly [doc].
-5. `reasoning_effort` for this model is `none`, `low`, `medium`, `high` or `max` [doc]; the live list
-   is in `/v1/models` under `reasoning.supported_efforts` [source]. The Strata pod's "`medium` gives
-   HTTP 400" was Strata's.
+5. `reasoning_effort` for this model is `none`, `low`, `medium`, `high`, `xhigh` or `max`: the live
+   `/v1/models` list carries `xhigh` too, which the docs at the tag omitted [measured 2026-12-13].
+   The Strata pod's "`medium` gives HTTP 400" was Strata's.
 6. DFlash 2 **does** exist for Qwen4 here and is the default drafter. The Strata pod's note said
    otherwise about Strata 0.2.29.
 7. On a 32 GB card every expert is in VRAM, so a native run never exercises the RAM expert path.
@@ -198,9 +205,9 @@ experts (60% by default) [doc], so the CPU counts.
 - d. Whether `--vram-reserve-mib` shrinks the expert cache the way `make emu` assumes.
 - e. The spelling `--set "--kv int8"` for `basalt-bench` (names without dashes are the alternative).
 - f. The `/tokenize` response shape that `needle.py` uses (it falls back to an estimate).
-- g. Whether the automatic `pool-workers` count respects the container's CPU quota. The binary reads
-  `/proc/self/cgroup` [source], but the strings beside it are about CPU affinity, so it may only
-  be learning which cores it may use.
+- g. RESOLVED [measured]: the automatic count respected the quota — `pool=26` on the pod's 27.2-core
+  cgroup quota (workers plus the host thread fit it), shown by the start-up line
+  `auto ram-experts=10.4GB pool-affinity=auto pool=26`.
 
 ## 9. The toolkit (this directory)
 
@@ -219,10 +226,11 @@ shakedown/stop/status scripts were still awaiting their first run as of this lin
 | `02-install-engines.sh` | ran on the pod; the `basalt doctor` step does not exist in the release (§8b-12) and was replaced with `--version` + `--list-flags` [measured] |
 | `03-download-model.sh` | ran on the pod: 34.4 GB in 43 s, size and sha256 gates passed [measured] |
 | `04-config.sh` | config keys from the v0.7.3 README and examples [doc] |
-| `05-launch.sh` | engine flags found in the v0.7.3 binary; readiness from `/health` as in the server code [source]; not run |
-| `06-shakedown.sh` | routes, the 401 body and `timings` keys read from the v0.7.3 server source [source]; not run |
+| `05-launch.sh` | ran clean on the pod: the flag gate passed against `list-flags.txt`, loaded in 7.4 s, READY after 20 s [measured] |
+| `06-shakedown.sh` | ran clean end to end: 6/6 PASS on the first try [measured] |
 | `07-bench.sh` | flags from the v0.7.3 diagnostics table [doc]; not run |
-| `stop.sh`, `status.sh`, `needle.py` | written blind; not run |
+| `stop.sh` | not yet run (the first `make stop` / `make restart` tests it; `status.sh` ran clean [measured]) |
+| `needle.py` | written blind; not run |
 
 When a script breaks on the pod, fix the script and commit the fix, so that `make all` stays a true
 description of the setup.
@@ -231,6 +239,9 @@ description of the setup.
 
 In order. `[check]` only reads; `[action]` changes something. Record results in §2–§5 and promote
 labels as you go. If time runs short, the earlier phases matter more.
+
+> **Progress 2026-12-13:** phases 1–5 done [measured] (§2–§5); phase 7's file+shell test done, the
+> "one small real task" remains; phases 6 and 8–12 open.
 
 **0. Before the session** (the user, at pod creation) — [action] a template on Ubuntu 24.04 with
 CUDA 13.2; disk >= 80 GB; no public ports, SSH only; this branch on the pod.
