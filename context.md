@@ -73,7 +73,8 @@ previous pod].
 ## 3. What is running
 
 Basalt v0.7.3, **native** profile, up as of 2026-12-13 [measured]: `http://127.0.0.1:8080/v1`, model
-id `qwen4-35b-a3b-nvfp4`, **ctx 1048576** (the model's full window; see the sweep in §5), kv int8,
+id `qwen4-35b-a3b-nvfp4`, **ctx 524288** — the setting chosen for the planned RTX 5070 Ti (emu16
+sweep, §5); the 32 GB card could carry more but the evals should match the home PC, kv int8,
 ple-io ram, api-key on. tmux session `basalt`; server
 log `~/basalt.log`; engine log `~/.cache/basalt/2b6e2668d86e1b56/engine.log`. Loaded in ~9 s (cuda0
 19.1 GiB, n-gram table 10.7 GiB in RAM); idle VRAM 21.3/32.6 GiB, RAM anon ~33 GB, pool=26 workers.
@@ -113,7 +114,7 @@ are self-reported [third party].
 | RTX 5060 Ti 16 GB, PCIe 4.0 x8, Ryzen 7 5700X, 31 GB DDR4 | 8,069–9,503 on 45K–179K-token prompts | 157–165 short prompt; 91–110 with 45K–179K loaded | one GitHub comment |
 | RTX A4000 16 GB on Strata (our previous pod) | not measured | ~105 warm | [measured 2026-12-12] |
 | **This pod, native** [measured 2026-12-13, shakedown single runs, 575 W, v0.7.3] | 36,387 on one fresh 28.8K-token prompt (16K/64K fixtures pending `make bench`) | 400 (512-tok story, thinking off) / pending / 478 (short tool turn, effort `high`); drafts accepted 56–72% | shakedown, not `basalt-bench` |
-| **This pod, emu16** | | | |
+| **This pod, emu16** [measured 2026-12-13, needle sweep, 575 W, v0.7.3] | 35.5K / 33.2K / 28.9K at 119K / 236K / 472K loaded; 15.3K at 798K loaded | 341 / 315 / 293 full-window decode at those depths; 261 at 798K (hit 68%); short-context decode 333–354 | emu16 = upper bound for a real 5070 Ti (pod CPU/RAM faster, §8b-16) |
 
 How to read it: prose is what most of a coding reply feels like; "structured" is JSON and tool
 arguments, where the drafter keeps nearly every draft. On a 5070 Ti the slowest prompt reads belong
@@ -139,6 +140,13 @@ experts (60% by default) [doc], so the CPU counts.
   expert stays in VRAM to 99% of the full window. The decay above is attention over the context
   itself. Parking a ~1M-token conversation costs ~18 GB of RAM anon (33 → 51.6 GB across the big
   needles) — fine within the 131 GiB cgroup limit.
+- **The emu16 sweep** (16 GiB budget via `--vram-reserve-mib`, the 5070 Ti emulation): the engine
+  self-caps max-context at **886,784** on that budget and splits the pack 13.0 GiB experts in VRAM +
+  6.6 GiB resident RAM copy. The knee: windows to **524288 keep near-native depth performance**
+  (full-window decode 293 tok/s = 86% of short-context, expert hit 96.8%); at the 886,784 cap with
+  798K loaded the read halves (hit 39.6%) and decode hits 68% expert hit. `CONTEXT` was set to
+  **524288** on this basis (§6) — it is the largest window that stays performant when full on a
+  16 GB-class budget.
 
 ## 6. Decisions
 
@@ -149,7 +157,7 @@ experts (60% by default) [doc], so the CPU counts.
 | Quant | the Strata pod's "UD-IQ4_XS" does not apply | Basalt reads `.basalt` packs, not Unsloth GGUFs, for this model [doc] |
 | KV cache | int8 | upstream's recommendation; fp16 is the default, nvfp4 costs quality [doc] |
 | n-gram table | `--ple-io ram` | locks 10.73 GiB and reads rows faster [doc]; the pod and the home PC have the RAM |
-| Context | 1048576 | [measured 2026-12-13, was 131072] the full window is free on the 32 GB card: the sweep in §5 shows no expert eviction to 99% fill; KV pool is elastic. The community bench preset (66661) is unaffected — but `make bench` standard passes `--max-context $CONTEXT`, so its rows will be at 1M, not comparable to community rows; decide before phase 8 |
+| Context | 524288 | [measured 2026-12-13] the 5070 Ti knee from the emu16 sweep (§5): the largest window that stays performant at full depth on a 16 GB budget; the engine's hard cap there is 886,784, and the pod could carry 1,048,576 but that headroom does not transfer to the home card. The community bench preset (66661) is unaffected — but `make bench` standard passes `--max-context $CONTEXT`, so its rows will be at 524288, not comparable to community rows; decide before phase 8 |
 | Drafter | the default (DFlash 2 on one card) | fastest on structured output, a little slower on prose than MTP [doc] |
 | Reasoning effort | `high` | pinned for OpenCode; valid on both engines |
 | Sampling | the pack's defaults | temperature 1.0, top-p 0.95, top-k 20 [doc], as before |
@@ -218,6 +226,14 @@ experts (60% by default) [doc], so the CPU counts.
     flag [measured — a needle at fill 1.0 overshoots the window and 400s; use fill <= 0.99 there].
 15. `make stop` ran clean on the first try (server gone, "GPU holds 2 MiB"); `status.sh` and
     `needle.py` also passed their first runs [measured].
+16. On a 16 GiB budget (`make emu`) the engine itself caps max-context at **886,784** (native: the
+    full 1,048,576) and starts with the experts split 13.0 GiB VRAM + 6.6 GiB resident RAM copy
+    [measured]. Pod emu16 numbers are an **upper bound** for a real 5070 Ti: the resident-expert
+    tier runs on the pod's 27-core host and fast RAM; the home 5800X/DDR4 will degrade harder at
+    depth (video: 73 tok/s decode at 800K loaded vs our emu's 261).
+17. Home-PC display note: the 5800X has no iGPU, so the user's 34" ultrawide hangs off the card.
+    A desktop idles at ~300–800 MiB of VRAM [third party, typical]; it comes out of the expert
+    cache's budget and the engine adapts — expected dip ≈ 1–2 points of hit rate. Nothing structural.
 
 **8c. Unverified points in the scripts.** Each is the first thing to check in the step that uses it:
 
@@ -264,10 +280,10 @@ description of the setup.
 In order. `[check]` only reads; `[action]` changes something. Record results in §2–§5 and promote
 labels as you go. If time runs short, the earlier phases matter more.
 
-> **Progress 2026-12-13:** phases 1–5 and 7's file+shell test done [measured] (§2–§5); the **native
-> half of phase 9 done**: the context sweep to the full 1,048,576 window passed with no expert
-> eviction (§5), and CONTEXT is now 1048576. Open: phase 6 (idempotency), 7's "one small real task",
-> phase 8 (benches — stop the server first), phase 9's emu16 half, phases 10–12.
+> **Progress 2026-12-13:** phases 1–5 and 7's file+shell test done [measured] (§2–§5); **phase 9
+> done**: the native sweep to the full 1,048,576 window passed with no expert eviction, and the emu16
+> sweep found the 5070 Ti knee — `CONTEXT` is now **524288** (§5, §6, §8b-16). Open: phase 6
+> (idempotency), 7's "one small real task", phase 8 (benches — stop the server first), phases 10–12.
 
 **0. Before the session** (the user, at pod creation) — [action] a template on Ubuntu 24.04 with
 CUDA 13.2; disk >= 80 GB; no public ports, SSH only; this branch on the pod.
