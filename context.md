@@ -52,20 +52,20 @@ Pod results double as purchase evidence; report speeds honestly.
 
 ## 2. Pod facts
 
-Stated by the user [user]; everything else is to be measured. Fill this table in from `make preflight`.
+Stated by the user [user]; everything else measured with `make preflight` on 2026-12-13 [measured].
 
 | Item | Value |
 |---|---|
-| GPU | 1x RTX 5090, 32 GB VRAM |
-| RAM | 60 GB |
-| CPU | 15 vCPU |
-| CUDA | 13.2 available on the template |
-| OS of the template | choose Ubuntu 24.04 (the release archive refuses glibc < 2.38) |
-| Driver | TBD (`make preflight`; needs R580 or newer) |
-| Disk | TBD (choose >= 80 GB when creating the pod) |
-| cgroup limits | TBD (`cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/cpu.max`) |
-| Port 8081 | TBD (RunPod's nginx held it on the previous pod) |
-| Power limit, PCIe link | TBD (`make bench-hardware`) |
+| GPU | RTX 5090, 32,607 MiB, compute cap 12.0 |
+| RAM | cgroup limit ≈ 131 GiB — the "60 GB" [user] was an understatement |
+| CPU | cgroup quota 27.2 cores — the "15 vCPU" [user] was an understatement |
+| CUDA | toolkit 13.3 on the template; cuBLAS 13 on the loader's path |
+| OS of the template | Ubuntu 24.04, glibc 2.39, GLIBCXX_3.4.32 present |
+| Driver | 595.112.07 — R580+ satisfied; not a 615 build, so the 615.71.09 loop bug (§8b-4) is moot |
+| Disk | overlay `/`: 117 GB free before the pack |
+| cgroup limits | `memory.max` 140999999488 (~131 GiB); `cpu.max` 2720000 100000 (27.2 cores) |
+| Port 8081 | RunPod's nginx, confirmed via `ss -tlnp` (it also holds 3001 and 8001); 8080 free |
+| Power limit, PCIe link | 575 W; PCIe 5.0 x16 (current = max). `make bench-hardware` still owes the CPU/RAM figures |
 
 `nproc` and `free` report the host inside a container; trust the cgroup files [measured on the
 previous pod].
@@ -180,11 +180,18 @@ experts (60% by default) [doc], so the CPU counts.
 10. The engine's own log is `~/.cache/basalt/<id>/engine.log` [doc].
 11. The community bench writes into a **git checkout** (`--community-dir`); the release archive has
     no `docs/community` [source].
+12. The release binary has **no `doctor` subcommand** — its usage lists only `serve`, `--version`
+    and `generate` (main-lead, like §8b-2). `02-install-engines.sh` was written expecting one and
+    died on it; replaced with `--version` + `--list-flags` [measured]. `bin/` holds `basalt`,
+    `basalt-bench`, `basalt-probe`, `basalt-vision` — no `basalt-device`/`basalt-plan`, as §8b-2
+    said.
+13. `--list-flags` prints one flag per line, already lowercase with leading dashes, so the launch
+    gate's loose match works [measured] — this closes 8c-a.
 
 **8c. Unverified points in the scripts.** Each is the first thing to check in the step that uses it:
 
-- a. The output format of `bin/basalt --list-flags` (the launch script matches flag names loosely
-  against it; the server repeats the check properly at start).
+- a. ~~The output format of `bin/basalt --list-flags`~~ RESOLVED [measured]: one flag per line,
+  lowercase, leading dashes (§8b-13).
 - b. Whether the Python server's command line carries the config path. `stop.sh` and `status.sh`
   look for it, or for `bin/basalt serve`.
 - c. Whether interrupting the tmux pane (`C-c`) stops the server cleanly.
@@ -201,15 +208,16 @@ experts (60% by default) [doc], so the CPU counts.
 idempotent. Every step runs on its own. Day to day: `status stop restart logs`. Knobs are in
 `config.env`. Redeploy by cloning this branch on a new pod and running `make all`. Do not `make -j`.
 
-What has been checked, per file. All pass `bash -n`; **none has been executed**. The first run on
-the pod is the first real test of every one of them.
+What has been checked, per file. First runs happened on the pod 2026-12-13 (preflight, deps,
+engines, model — two script bugs found and fixed, see the table and §8b-12); the config/launch/
+shakedown/stop/status scripts were still awaiting their first run as of this line.
 
 | File | Basis |
 |---|---|
-| `preflight.sh` | gates from the v0.7.3 platform notes [doc] |
-| `01-deps.sh` | the Strata pod's script minus the build tools [measured there] |
-| `02-install-engines.sh` | archive URL, checksum, folder layout and `requirements.txt` checked against the real v0.7.3 archive [source]; the venv and `basalt doctor` not run |
-| `03-download-model.sh` | pack size and sha256 are the HF repo's current LFS metadata [source] |
+| `preflight.sh` | ran on the pod 2026-12-13; one bug found (nvidia-smi queried without `nounits`) and fixed [measured] |
+| `01-deps.sh` | ran clean on the pod [measured] |
+| `02-install-engines.sh` | ran on the pod; the `basalt doctor` step does not exist in the release (§8b-12) and was replaced with `--version` + `--list-flags` [measured] |
+| `03-download-model.sh` | ran on the pod: 34.4 GB in 43 s, size and sha256 gates passed [measured] |
 | `04-config.sh` | config keys from the v0.7.3 README and examples [doc] |
 | `05-launch.sh` | engine flags found in the v0.7.3 binary; readiness from `/health` as in the server code [source]; not run |
 | `06-shakedown.sh` | routes, the 401 body and `timings` keys read from the v0.7.3 server source [source]; not run |

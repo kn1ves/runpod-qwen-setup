@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.." && source ./config.env
 fail() { echo "FAIL: $*" >&2; exit 1; }
 warn() { echo "WARN: $*" >&2; }
 ok()   { echo "  ok: $*"; }
-gq()   { nvidia-smi --query-gpu="$1" --format=csv,noheader 2>/dev/null | head -1 || true; }
+gq()   { nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits 2>/dev/null | head -1 || true; }
 # at_least HAVE NEED — true when HAVE sorts at or after NEED as a version
 at_least() { [ -n "$1" ] && [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | sed -n 2p)" = "$1" ]; }
 
@@ -60,7 +60,7 @@ if ldconfig -p 2>/dev/null | grep -qE 'libcublas(Lt)?\.so\.13'; then
 elif ls /usr/local/cuda*/lib64/libcublas.so.13 >/dev/null 2>&1; then
   warn "cuBLAS 13 is in /usr/local/cuda*/lib64 but not on the loader's path — 'make engines' adds it to LD_LIBRARY_PATH in ~/.bashrc."
 else
-  warn "libcublas.so.13 not found — install the CUDA 13 cuBLAS package; 'bin/basalt doctor' names what is missing and its fix."
+  warn "libcublas.so.13 not found — install the CUDA 13 cuBLAS package (the engine refuses to start without it)."
 fi
 PYV=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)
 at_least "$PYV" 3.12 || warn "python3 is ${PYV:-missing}; Basalt's server needs 3.12+ ('make engines' looks for python3.12)."

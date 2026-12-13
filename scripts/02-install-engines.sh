@@ -56,8 +56,8 @@ fi
 .venv/bin/python -c 'import jinja2, numpy, pypdf, psutil, regex, tqdm, yaml, PIL'
 [ -x .venv/bin/pip ] && .venv/bin/pip check      # a venv made by uv carries no pip
 
-echo "== basalt doctor (one line per missing piece, with its fix) =="
-"$BASALT_DIR/bin/basalt" doctor || { echo "basalt doctor reported the problems above — fix them before 'make launch'" >&2; exit 1; }
+echo "== basalt --version (this release has no 'doctor' subcommand — the checks above stand in for it) =="
+"$BASALT_DIR/bin/basalt" --version
 "$BASALT_DIR/bin/basalt" --list-flags > "$BASALT_DIR/list-flags.txt" 2>&1 || true
 
 if command -v opencode >/dev/null 2>&1; then
