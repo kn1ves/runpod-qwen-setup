@@ -1,0 +1,130 @@
+# Code Review: `export_service.py`
+
+**Scope reviewed:** `export_report()` (lines 7–17) and module-level constant (line 4). Reviewed as-is; no files modified.
+
+The function writes CSV exports without escaping, without validating the path, and without writing atomically. Each problem below lists severity, location, why it's wrong, and a concrete fix.
+
+---
+
+## Critical
+
+### C1. Path traversal → arbitrary file write (lines 8–9)
+- **Location:** `export_report`, lines 8–9.
+- **Why wrong:** `user_id` and `report_name` are interpolated directly into the path. A caller (or an HTTP parameter that reaches this function unvalidated) can pass `report_name="../../../../etc/evil"` or `user_id="../alice"`. That writes outside `EXPORT_ROOT`, or overwrites another user's export file (cross-user write). An empty `user_id` silently writes into the shared root, where any two users can collide. A `/` or NUL byte in either input also produces confusing `OSError`s.
+- **Fix:** Validate both components against a strict charset, then verify the resolved path stays under the root as defense in depth:
+
+```python
+import re
+_SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+if not _SAFE.fullmatch(str(user_id)) or not _SAFE.fullmatch(report_name):
+    raise ValueError("invalid user_id or report_name")
+root = os.path.realpath(EXPORT_ROOT)
+path = os.path.join(root, str(user_id), f"{report_name}.csv")
+if os.path.commonpath([root, os.path.realpath(path)]) != root:
+    raise ValueError("path escapes export root")
+```
+
+### C2. CSV formula injection (lines 12–14)
+- **Location:** `export_report`, lines 13–14.
+- **Why wrong:** Cell values are written raw. If `r['name']` starts with `=`, `+`, `-`, or `@` (e.g., a name like `=HYPERLINK("http://evil","x")` or `@sum(...)`), Excel/Google Sheets execute it as a formula when a user opens the export. This is a classic stored-CSV-injection vector (OWASP CSV Injection) — the attacker is whoever controls row data, the victim is whoever opens the file.
+- **Fix:** After switching to `csv.writer` (see C3), neutralize dangerous leading characters, e.g. prefix a single quote or tab when `value.lstrip()[:1] in {"=", "+", "-", "@", "\t", "\r"}`. Note the `-` prefix breaks legitimate negative numbers, so either escape only `= + @` or sanitize at data-entry time — pick one policy and document it.
+
+---
+
+## Major
+
+### M1. CSV values are not escaped — malformed output (lines 12–14)
+- **Location:** `export_report`, lines 12–14.
+- **Why wrong:** Hand-rolled CSV breaks on the first value containing a comma, double quote, or newline. `"Doe, Jane"` silently shifts every subsequent column; embedded newlines corrupt the row structure entirely. Output is wrong with no error raised.
+- **Fix:** Use the `csv` module, which handles quoting per RFC 4180:
+
+```python
+import csv
+w = csv.writer(f)
+w.writerow(("id", "name", "amount"))
+w.writerows((r["id"], r["name"], r["amount"]) for r in rows)
+```
+
+### M2. Non-atomic write: readers see truncated/empty files, concurrent writes interleave (lines 10–16)
+- **Location:** `export_report`, lines 10–16.
+- **Why wrong:** `open(path, "w")` truncates the destination *immediately*, before any data is written. Consequences: (a) any concurrent reader (a download endpoint polling the file) observes an empty or half-written file; (b) two concurrent exports of the same report interleave or clobber each other; (c) any failure mid-loop — `KeyError`, disk full, generator exception — leaves a torn file at the final path that looks valid. A concurrent export destroyed by a later failing one is silent data loss.
+- **Fix:** Write to a temp file in the same directory, then atomically publish:
+
+```python
+import tempfile
+directory = os.path.dirname(path)
+fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{report_name}.", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
+        csv.writer(f).writerows(...)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)   # atomic on POSIX and Windows
+except BaseException:
+    os.unlink(tmp)
+    raise
+```
+
+Bonus: because `mkstemp` creates the temp file with `O_EXCL`, this also eliminates the symlink-following window — see M3.
+
+### M3. `open()` follows symlinks (TOCTOU) (line 10)
+- **Location:** `export_report`, line 10.
+- **Why wrong:** If anything can plant a symlink at the expected path (another process, a pre-existing link, or an attacker who exploited C1 previously), `open(path, "w")` writes *through* the link to an arbitrary target. Even with the C1 validation, the check-then-open sequence is a classic time-of-check-to-time-of-use race.
+- **Fix:** Covered by M2's `mkstemp` + `os.replace` (the temp name is attacker-unpredictable and `O_EXCL`; `os.replace` swaps the symlink itself rather than following it). If you must open the destination directly instead, use `os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)` and wrap with `os.fdopen`.
+
+### M4. Default file/directory permissions leak user data (lines 9–10)
+- **Location:** `export_report`, lines 9–10.
+- **Why wrong:** `os.makedirs` and `open` honor the process umask — typically `0o755` dirs and `0o644` files. These exports contain per-user data (names, amounts), so any other account on the host can read them, and the per-user directories are world-traversable. This is a privacy/data-isolation defect on a multi-user box.
+- **Fix:** Create the directory with `os.makedirs(directory, mode=0o700, exist_ok=True)` (note: mode is masked by umask, so also `os.chmod(directory, 0o700)` if strictness matters), and create files at `0o600` — which `mkstemp` in M2 already gives you for free.
+
+### M5. No explicit encoding → locale-dependent crash or mojibake (line 10)
+- **Location:** `export_report`, line 10.
+- **Why wrong:** `open(path, "w")` uses the locale default encoding. Under a `C`/`POSIX` locale (common in containers/schedulers), writing any non-ASCII name raises `UnicodeEncodeError` and — combined with M2 — leaves a truncated file. On Windows (cp1252) it silently mangles names. Excel additionally misreads plain UTF-8 CSV unless it has a BOM.
+- **Fix:** Always pass an encoding: `encoding="utf-8"` minimum; use `encoding="utf-8-sig"` if the consumers open these in Excel. When using `csv.writer`, also pass `newline=""` as required by the `csv` docs.
+
+### M6. `KeyError` on malformed rows crashes mid-write with no input validation (line 14)
+- **Location:** `export_report`, lines 13–14.
+- **Why wrong:** A row missing any of `id`/`name`/`amount` raises `KeyError` halfway through the file, and nothing tells the caller how far it got. There is also no validation that `rows` is an iterable of dicts, so a list of tuples fails with an opaque error. The blast radius is amplified by M2 (partial file left behind).
+- **Fix:** Validate rows up front (fail before opening the file), or normalize with `row.get(key, "")` if blanks are acceptable — decide the contract explicitly. With M2's atomic write, at minimum the failure no longer corrupts the published file.
+
+---
+
+## Minor
+
+### m1. Manual `open`/`try`/`finally`/`close` instead of a context manager (lines 10–16)
+- **Location:** `export_report`, lines 10–16.
+- **Why wrong:** The file handle lives outside the `try`. It happens to be safe in this exact code, but the pattern breaks the moment anyone inserts a line between `open()` and `try:` — a guaranteed future fd leak. `with` is the idiom reviewers and linters expect.
+- **Fix:** `with open(...) as out:` (or `with os.fdopen(fd, ...) as f:` per M2), dropping the `finally` block.
+
+### m2. f-string path concatenation instead of `os.path.join`/`pathlib` (line 8)
+- **Location:** `export_report`, line 8.
+- **Why wrong:** `f"{EXPORT_ROOT}/{user_id}/..."` breaks subtly if `EXPORT_ROOT` ever gains a trailing slash (`//`), skips separator normalization, and is how C1 slipped through in the first place — manual concatenation hides path semantics.
+- **Fix:** `path = os.path.join(EXPORT_ROOT, str(user_id), f"{report_name}.csv")`, or `pathlib.Path(EXPORT_ROOT) / str(user_id) / f"{report_name}.csv"` with `path.resolve()` for the M2/M3 checks.
+
+### m3. Hardcoded `EXPORT_ROOT` global — untestable and unconfigurable (lines 4, 8)
+- **Location:** module line 4, used at line 8.
+- **Why wrong:** The destination root is baked in. Tests must either write to the real `/srv/exports` (needs root, touches live data) or monkeypatch a global; deployments can't relocate the export dir. The function is also hard to compose — callers can't redirect output.
+- **Fix:** Make it a parameter: `def export_report(user_id, report_name, rows, export_root=EXPORT_ROOT):`. Tests then pass a `tmp_path`.
+
+### m4. Silent overwrite of an existing export (line 10)
+- **Location:** `export_report`, line 10.
+- **Why wrong:** Re-exporting the same name destroys the previous file with no warning, no versioning, and no signal to the caller. Whether that's intended is undocumented; it's also the mechanism behind the cross-user-overwrite impact in C1.
+- **Fix:** If overwrite is intended, document it in the docstring and return metadata (bytes written, `created` vs `replaced`). If not, publish to a unique name (timestamp/uuid suffix) or opt into overwrite explicitly.
+
+### m5. Thin API: no type hints, no error contract, no size guard (lines 7–17)
+- **Location:** whole function.
+- **Why wrong:** Signatures are untyped, so a `user_id` of `None` or a non-dict `row` fails late with an unhelpful error. There's also no cap on output size — a caller streaming unbounded rows can exhaust disk on `/srv` (a soft DoS), and failures are indistinguishable from successes except by exception type.
+- **Fix:** Add hints (`user_id: str, report_name: str, rows: Iterable[Mapping[str, object]] -> str`), document raised exceptions in the docstring, and optionally enforce a max-rows/max-bytes limit that raises a clear error before publishing.
+
+---
+
+## Summary
+
+| Severity | Count | Themes |
+|---|---|---|
+| Critical | 2 | Path traversal (C1), CSV formula injection (C2) |
+| Major | 6 | Unescaped CSV (M1), non-atomic write (M2), symlink/TOCTOU (M3), world-readable permissions (M4), missing encoding (M5), missing row validation (M6) |
+| Minor | 5 | Context manager, path joining, hardcoded root, silent overwrite, API surface |
+
+**Recommended merge blocker:** C1, C2, M1, and M2 must be fixed before this merges — they are exploitable (C1/C2) or silently corrupt user data (M1/M2). The single change of "validate inputs + `csv.writer` + `mkstemp`/`os.replace` + explicit encoding/permissions" resolves all four in one pass and clears M3–M6 largely for free.

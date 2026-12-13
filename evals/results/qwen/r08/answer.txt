@@ -1,0 +1,166 @@
+# Code Review: `export_service.py`
+
+Single 17-line module, one function: `export_report(user_id, report_name, rows)`. I found 11 issues, ordered by severity. No files were modified.
+
+---
+
+## CRITICAL
+
+### 1. Path traversal — arbitrary file write/overwrite (lines 7–9)
+
+**Affects:** `export_report`, line 8 (`path = f"{EXPORT_ROOT}/{user_id}/{report_name}.csv"`)
+
+**Why it's wrong:** `user_id` and `report_name` are interpolated straight into the path with no validation. A caller passing `user_id="../../etc/cron.d"` and `report_name="backdoor"` writes outside `/srv/exports` entirely — and a service that writes to `/srv/exports` typically runs privileged, so this is arbitrary file creation/overwrite (overwrite clobbers whatever exists; e.g. a `report_name` of `../passwd`-style target replaces real files). Even `user_id = "a/../../b"` or a `report_name` containing `/` silently escapes the intended directory. The `os.makedirs` on line 9 also happily creates attacker-chosen directories.
+
+**Fix:** Validate both inputs against a strict allow-list before building the path, and verify the final path stays under the root:
+
+```python
+import re
+
+def export_report(user_id, report_name, rows):
+    for part in (user_id, report_name):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", part):
+            raise ValueError(f"invalid component: {part!r}")
+    path = os.path.join(EXPORT_ROOT, user_id, f"{report_name}.csv")
+    root = os.path.realpath(EXPORT_ROOT)
+    if os.path.commonpath([os.path.realpath(path), root]) != root:
+        raise ValueError("path escapes export root")
+```
+
+Also check `len(user_id) + len(report_name)` against filesystem name limits (255 bytes per component, `PATH_MAX` overall) so you fail cleanly rather than with an opaque `OSError`. For defense in depth against symlink games (if `/srv/exports` is ever writable by untrusted local users), open with `os.open(..., os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW)`.
+
+---
+
+## MAJOR
+
+### 2. No CSV quoting/escaping — output is corrupt and injectable (line 14)
+
+**Affects:** `export_report`, line 14 (`out.write(f"{r['id']},{r['name']},{r['amount']}\n")`)
+
+**Why it's wrong:** Fields are concatenated raw. A `name` containing a comma (`"Smith, John"`), a double quote, or a newline — all common in real data — shifts every subsequent column or breaks the row across lines, producing a malformed CSV that any consumer will mis-parse. This is a correctness bug that will bite as soon as real names flow through. Secondarily, values starting with `=`, `+`, `-`, or `@` (e.g. a name `=cmd|' /C calc'!A0`) are executed as formulas when the export is opened in Excel/Google Sheets — classic CSV injection, a security issue for downstream consumers.
+
+**Fix:** Use the standard library, which implements RFC 4180 quoting correctly:
+
+```python
+import csv
+with open(path, "w", newline="", encoding="utf-8") as out:
+    w = csv.writer(out)
+    w.writerow(["id", "name", "amount"])
+    w.writerows((r["id"], r["name"], r["amount"]) for r in rows)
+```
+
+And, per your threat model for spreadsheet clients, neutralize formula injection (e.g. prefix values starting with `=+-@\t\r` with a `'`, or strip those leading characters) — state the policy in the docstring.
+
+### 3. Non-atomic write — partial/corrupt files visible, concurrent exports clobber each other (lines 10–16)
+
+**Affects:** `export_report`, lines 10–16
+
+**Why it's wrong:** The file is written in place at its final path. Two consequences:
+- If anything fails mid-loop (`KeyError` from a missing field, `UnicodeEncodeError`, disk full), a truncated file is left behind at the path the function is about to report as success — a caller that retries or reads it gets corrupt data, and on exception the previous good export is already destroyed (open with `"w"` truncates immediately).
+- Two concurrent exports of the same user/report interleave writes into the same file, yielding garbage.
+
+**Fix:** Write to a uniquely-named temp file in the same directory, then atomically publish it with `os.replace()` (atomic on POSIX):
+
+```python
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", newline="", encoding="utf-8") as out:
+        ...write...
+        out.flush()
+        os.fsync(out.fileno())   # optional, for durability
+    os.replace(tmp, path)
+except BaseException:
+    os.unlink(tmp)
+    raise
+```
+
+If overwriting an existing export should be an error instead, additionally open the final target with `O_CREAT | O_EXCL` after the rename check, or take a per-path lock (e.g. `fcntl.flock` on a lock file) around the whole operation.
+
+### 4. Implicit file encoding and missing `newline=""` (line 10)
+
+**Affects:** `export_report`, line 10 (`open(path, "w")`)
+
+**Why it's wrong:** No `encoding` means the platform/locale default is used (often UTF-8 on Linux, but cp1252/ascii elsewhere). A customer named `Ünïcödé` or `名前` will either raise `UnicodeEncodeError` mid-write (leaving the partial file from issue #3) or produce mojibake. Also, writing text lines with `"\n"` without `newline=""` triggers platform-dependent newline translation; the `csv` module's own documentation requires `newline=""` to avoid doubled `\r\r\n` on Windows.
+
+**Fix:** `open(path, "w", newline="", encoding="utf-8")`. If consumers need a BOM-detectable file for Excel, use `encoding="utf-8-sig"` deliberately rather than by accident.
+
+### 5. Unvalidated row shape — `KeyError`/`TypeError` leak to the caller (lines 13–14)
+
+**Affects:** `export_report`, lines 13–14
+
+**Why it's wrong:** `r['id']`, `r['name']`, `r['amount']` assume every element is a dict with exactly these keys. A row missing one raises `KeyError` halfway through writing (again leaving a truncated file per issue #3), and a non-dict row raises `TypeError`. Nothing is documented, and no input validation exists.
+
+**Fix:** Validate up front and fail fast before touching the filesystem:
+
+```python
+for i, r in enumerate(rows):
+    missing = {"id", "name", "amount"} - r.keys()
+    if missing:
+        raise ValueError(f"row {i} missing fields: {missing}")
+```
+
+Or use `r.get("id", "")` etc. if empty values are an acceptable contract — but pick one and document it.
+
+### 6. Unbounded overwrite of prior exports with no feedback (line 10)
+
+**Affects:** `export_report`, line 10
+
+**Why it's wrong:** `open(path, "w")` silently truncates and replaces any existing export. If the same report is exported twice (or two users collide via issue #1), the old data is gone with no warning, no versioning, and no way for the caller to know. Combined with issue #3 this is also a data-safety problem: a failed second export destroys the first.
+
+**Fix:** Decide the contract explicitly. Either (a) include a timestamp/nonce in the filename (`f"{report_name}_{datetime.now():%Y%m%dT%H%M%S}.csv"`) so exports accumulate, or (b) document overwrite semantics and make the overwrite atomic (temp + `os.replace`, per issue #3) so a failure can never destroy the previous file.
+
+---
+
+## MINOR
+
+### 7. Hardcoded `EXPORT_ROOT` (line 4)
+
+**Affects:** module scope, line 4
+
+**Why it's wrong:** A module-level constant makes the storage location unconfigurable and untestable — every test would write to (or need root access to) `/srv/exports`. It also bakes deployment assumptions into code.
+
+**Fix:** Make it a parameter with a config-backed default: `def export_report(user_id, report_name, rows, *, root=None):` reading `root = root or os.environ.get("EXPORT_ROOT", "/srv/exports")`.
+
+### 8. Default file/directory permissions (lines 9–10)
+
+**Affects:** `export_report`, lines 9–10
+
+**Why it's wrong:** `makedirs` and `open` use the process umask (typically 0777&~022 → dirs 0755, files 0644), so any local user can read every exported report. If reports contain personal or financial data (plausible, given `name`/`amount` columns), that's an unintended exposure.
+
+**Fix:** Create dirs with `os.makedirs(..., mode=0o700)` (note: umask still applies, so `os.chmod` the directory after creation if you need exactness) and tighten the file: `os.chmod(path, 0o600)` before `os.replace`, or open via `os.open(..., 0o600)`.
+
+### 9. `finally: out.close()` instead of a context manager (lines 10–16)
+
+**Affects:** `export_report`, lines 10–16
+
+**Why it's wrong:** Manual `open`/`try`/`finally: close` works here but is fragile and non-idiomatic: `close()` inside `finally` can itself raise (flushing the buffer to a full disk) and mask the original exception, and the pattern invites bugs when someone later adds code between `open` and `try`. Also, close-without-check means write errors surface late.
+
+**Fix:** `with open(...) as out:` handles ordering and exception-masking correctly (fold this into the temp-file rewrite from issue #3).
+
+### 10. Absolute server path returned to the caller (line 17)
+
+**Affects:** `export_report`, line 17 (`return path`)
+
+**Why it's wrong:** The function returns an internal filesystem path (`/srv/exports/...`). If this sits behind an API, that leaks server layout to clients and couples callers to storage details — you can't move the export root without breaking consumers. There's also no success/failure signal design beyond "exception or path".
+
+**Fix:** Return a public identifier or root-relative path (e.g. `f"{user_id}/{report_name}.csv"`), or return a small result object; keep the absolute path internal (log it, don't hand it out).
+
+### 11. Edge-case filename behaviors (lines 8, 14)
+
+**Affects:** `export_report`, lines 8 and 14
+
+**Why it's wrong:** A `report_name` that already ends in `.csv` yields `foo.csv.csv`; a `report_name` containing `/` (before issue #1 is fixed) creates subdirectories or escapes. Also `amount` is formatted via `f"{...}"`, so a float `1.0` serializes as `1.0` and a Decimal/float like `0.1+0.2` can emit long reprs — inconsistent with whatever numeric contract the CSV consumer expects. And `rows` being `None` fails with a bare `TypeError: 'NoneType' is not iterable` far from the cause.
+
+**Fix:** Strip a trailing `.csv` from `report_name` (or document that the caller must not include it) — moot once the allow-list from issue #1 forbids `/`. For amounts, format explicitly (`f"{r['amount']:.2f}"` or `Decimal` handling) per the agreed contract, and add an early `if rows is None: raise ValueError(...)` or require an iterable in the signature.
+
+---
+
+## Summary
+
+| Severity | Count | Headline |
+|---|---|---|
+| Critical | 1 | Path traversal → arbitrary file write (#1) |
+| Major | 5 | CSV escaping/injection (#2), non-atomic write (#3), encoding/newline (#4), row validation (#5), silent overwrite (#6) |
+| Minor | 5 | Hardcoded root (#7), permissions (#8), manual close (#9), path leakage (#10), filename/edge cases (#11) |
+
+The blocking item before merge is **#1**; **#2–#6** should be fixed in the same change since they interact (the temp-file rewrite in #3 is the natural place to land #2, #4, and #9 together). Performance is not a real concern at this size — row-by-row writing streams fine — though switching to `csv.writer.writerows` (#2) is also slightly faster than per-row f-strings.

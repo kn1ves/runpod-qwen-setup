@@ -1,0 +1,98 @@
+{
+ "key": {
+  "r08": {
+   "glm": "A",
+   "qwen": "B"
+  }
+ },
+ "scores": {
+  "r08": {
+   "qwen": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 4,
+    "false_positives": [
+     {
+      "claim": "#9: `finally: out.close()` can raise and mask the original exception, whereas `with open(...)` handles exception-masking correctly",
+      "why": "Technically wrong justification. `with` is sugar for the identical try/finally + close(); if close() raises while another exception is propagating, the outcome is exactly the same (the close error is raised, the original is chained as __context__). Use of `with` is a style preference, not a correctness difference, and this is correctly a duplicate of the real issue in #3 (partial file left on failure)."
+     },
+     {
+      "claim": "#6 (ranked MAJOR): 'Unbounded overwrite of prior exports with no feedback'",
+      "why": "Severity inflation / duplicate. Deterministic overwrite is the natural contract for regenerating an export and nothing in the code or docstring asks for versioning. The only substantive concern (a failed rewrite destroys the previous good file) is already issue #3; the rest is a design opinion presented as a major bug."
+     },
+     {
+      "claim": "#5 (ranked MAJOR): 'Unvalidated row shape \u2014 KeyError/TypeError leak to the caller'",
+      "why": "The function's evident contract is a list of dicts with id/name/amount; raising on malformed input is acceptable behaviour, so this is defensive-programming advice, not a major defect. The proposed fix is also flawed: it iterates `rows` up front, which silently exhausts a generator/iterator so the subsequent write loop emits zero rows."
+     },
+     {
+      "claim": "#10 'Absolute server path returned to the caller' and #7 'Hardcoded EXPORT_ROOT'",
+      "why": "Design preferences about an internal helper's contract, not defects in this code: returning the written path is the function's purpose and there is no evidence callers are untrusted or that the root must vary. They are labelled Minor, so mostly padding in an 11-item list for a 17-line function."
+     },
+     {
+      "claim": "#8 fix: 'os.chmod(path, 0o600) before os.replace'",
+      "why": "Minor inaccuracy in the fix: the chmod target should be the temp file, and `tempfile.mkstemp` (used in the #3 fix) already creates the file 0600, so the step is redundant."
+     }
+    ],
+    "judge_wall_s": 68.2
+   },
+   "glm": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 4,
+    "false_positives": [
+     {
+      "claim": "A '/' or NUL byte in either input also produces confusing OSErrors.",
+      "why": "A '/' in user_id or report_name does not normally raise OSError because os.makedirs silently creates nested subdirectories; a NUL byte raises ValueError ('embedded null byte'), not OSError."
+     },
+     {
+      "claim": "an attacker who exploited C1 previously [can plant a symlink at the expected path]",
+      "why": "C1 only allows writing files via open() and creating directories via os.makedirs(), not creating symlinks, so exploiting C1 cannot plant a symlink."
+     },
+     {
+      "claim": "breaks subtly if EXPORT_ROOT ever gains a trailing slash (//) ... and is how C1 slipped through in the first place",
+      "why": "Consecutive slashes inside a POSIX path do not break os.makedirs or open, and using os.path.join or pathlib.Path would not have prevented C1 (they still allow '..' traversal and even discard EXPORT_ROOT if an input starts with '/')."
+     },
+     {
+      "claim": "a user_id of None ... fails late with an unhelpful error",
+      "why": "Passing user_id=None does not raise an error at all; the f-string silently interpolates 'None' and writes to /srv/exports/None/<report_name>.csv (and Python type hints do not enforce types at runtime)."
+     },
+     {
+      "claim": "failures are indistinguishable from successes except by exception type",
+      "why": "Successes return the path string normally whereas failures raise an exception and do not return; they are fundamentally distinct outcomes, not indistinguishable from successes."
+     }
+    ],
+    "judge_wall_s": 163.9
+   }
+  }
+ }
+}

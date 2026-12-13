@@ -1,0 +1,43 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": true
+  }
+ ],
+ "quality": 4,
+ "false_positives": [
+  {
+   "claim": "A '/' or NUL byte in either input also produces confusing OSErrors.",
+   "why": "A '/' in user_id or report_name does not normally raise OSError because os.makedirs silently creates nested subdirectories; a NUL byte raises ValueError ('embedded null byte'), not OSError."
+  },
+  {
+   "claim": "an attacker who exploited C1 previously [can plant a symlink at the expected path]",
+   "why": "C1 only allows writing files via open() and creating directories via os.makedirs(), not creating symlinks, so exploiting C1 cannot plant a symlink."
+  },
+  {
+   "claim": "breaks subtly if EXPORT_ROOT ever gains a trailing slash (//) ... and is how C1 slipped through in the first place",
+   "why": "Consecutive slashes inside a POSIX path do not break os.makedirs or open, and using os.path.join or pathlib.Path would not have prevented C1 (they still allow '..' traversal and even discard EXPORT_ROOT if an input starts with '/')."
+  },
+  {
+   "claim": "a user_id of None ... fails late with an unhelpful error",
+   "why": "Passing user_id=None does not raise an error at all; the f-string silently interpolates 'None' and writes to /srv/exports/None/<report_name>.csv (and Python type hints do not enforce types at runtime)."
+  },
+  {
+   "claim": "failures are indistinguishable from successes except by exception type",
+   "why": "Successes return the path string normally whereas failures raise an exception and do not return; they are fundamentally distinct outcomes, not indistinguishable from successes."
+  }
+ ],
+ "judge_wall_s": 163.9
+}
