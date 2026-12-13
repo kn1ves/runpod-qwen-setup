@@ -1,86 +1,71 @@
-# pod-setup — Qwen4-35B-A3B on a Strata pod
+# pod-setup — Qwen4-35B-A3B on a Basalt pod (Blackwell)
 
-Reproducible setup for what is currently running on the RunPod A4000 pod:
-**Strata** serving `unsloth/Qwen4-35B-A3B-GGUF` **UD-IQ4_XS** on loopback for **OpenCode**,
-with a **llama.cpp** CUDA build as reference/fallback engine.
+Reproducible setup for **Basalt** serving Qwen4-35B-A3B (the official NVFP4 pack) on loopback for
+**OpenCode** on a Blackwell pod (written for a 1x RTX 5090 on RunPod).
 
-Everything is idempotent — re-run any step safely. All tunables live in `config.env`.
-**Agents:** read [`context.md`](./context.md) first — it records what was done, what is
-running, verified gotchas, and open items.
+Everything is idempotent: re-run any step safely. All tunables live in `config.env`.
+**Agents:** read [`context.md`](./context.md) first. It holds the plan, the pod's state, the gotchas
+and the open items.
+
+> **Status (2026-12-13):** the scripts were written away from the hardware, against the docs *and the
+> server source* of Basalt **v0.7.3** (the release they install). They are syntax-checked and nothing
+> more: the first run on the pod is their first real test. What is verified how is listed in
+> `context.md` §9.
 
 ## Quickstart on a fresh pod
 
 ```bash
-# copy this directory over (tar or scp), then:
-cd pod-setup
-make all          # unattended: preflight → deps → engines → llamacpp → model → config → launch → shakedown
+# pod template: CUDA 13.2 on Ubuntu 24.04 (Basalt's prebuilt archive needs glibc >= 2.38), >= 80 GB disk
+# get this branch onto the pod (git clone -b feature/basalt …, or tar the directory), then:
+cd runpod-qwen-setup
+make preflight     # [check] stops before downloading anything if the pod cannot run Basalt
+make all           # [action] deps → engines → model → config → launch → shakedown
 ```
 
-Do **not** use `make -j` — the steps must run serially (the scripts parallelize internally
-where safe: model download + build were deliberately run in parallel by hand once; the
-Makefile keeps it simple and sequential instead).
+Do **not** use `make -j`: the steps must run serially.
 
 ## Requirements
 
-- Debian/Ubuntu CUDA container image (RunPod default is fine), root
-- NVIDIA GPU, Ampere (sm_80) or newer for Strata
-- **≥ 55 GB disk free** (preflight enforces): ~30 GB GGUFs + ~21 GB Strata prepared trunk
-  + ~2 GB engine + ~3 GB llama.cpp build
-- RAM: this model wants ~22 GB anon; containers limited below ~30 GiB may need
-  `CONTEXT` lowered
+- RunPod pod with an NVIDIA Blackwell GPU (sm_120: RTX 50 series), driver R580 or newer
+- A **Ubuntu 24.04** CUDA 13.2 template: the release archive refuses glibc < 2.38
+- **≥ 50 GB disk free** for a fresh setup (the pack alone is 34.4 GB); 80 GB is comfortable
+- RAM: `--ple-io ram` locks 10.73 GiB; a run sized for a 16 GB card keeps the spilled experts in RAM too
 
-## Port map (important)
+## Port map
 
 | Port | Who | Notes |
 |---|---|---|
-| 8080 | Strata API | loopback only (`--access local`), API key required |
-| 8081 | **RunPod's nginx** | pre-installed on the pod image — do not use |
-| 8082 | llama.cpp A/B | only while running; stop Strata first |
+| 8080 | Basalt API + its stats page | loopback only (`host` in `basalt_config.json`), API key required |
+| 8081 | RunPod's nginx (on the previous pod) | do not use; `make preflight` checks |
 
-Never pass `--access lan`, never bind 0.0.0.0, never publish ports: an open endpoint
-lets strangers spend the GPU budget. The API key is the second gate, not the first.
+Never set `HOST` to anything but `127.0.0.1`, never publish ports: an open endpoint lets strangers
+spend the GPU budget. The API key is the second gate, not the first; `scripts/04-config.sh` refuses
+to write a non-loopback host and `make shakedown` verifies the bind.
 
 ## Targets
 
 - Full: `make all`
-- Steps: `preflight deps engines llamacpp model config launch shakedown`
-- Day-to-day: `status stop restart logs` and `ab` (llama.cpp A/B on 8082)
+- Steps: `preflight deps engines model config launch shakedown`
+- Day to day: `status stop restart logs`
+- Profiles: `make launch` (the card as it is) and `make emu` (sized for a 16 GB card: RTX 5070 Ti emulation)
+- Measurements (stop the server first; the bench starts its own engine): `bench`, `bench-hardware`,
+  `bench-community SUBMITTER=YourName`
+- Long context: `source config.env && python3 scripts/needle.py --tokens 131072`
 
 ## config.env knobs
 
 | Var | Meaning |
 |---|---|
-| `MODEL_REPO` / `QUANT` / `FAMILY` / `MODEL_SIZE` | which model; ids come from `strata scan --output json` |
-| `CONTEXT` | 131072 default; 262144 fits in 36 GiB RAM if ever needed |
-| `PORT` / `LLAMACPP_PORT` / `API_KEY` | serving |
-| `BUILD_JOBS` | keep at 8 — `nproc` lies on RunPod (reports host's 80 cores) |
-| `MIN_FREE_GB` | launch aborts below this (first launch writes ~21 GB) |
+| `PACK_REPO` / `PACK_FILE` / `PACK_BYTES` / `PACK_SHA256` | which pack, gated on size and checksum |
+| `ALIAS` | the model id Basalt reports and OpenCode asks for |
+| `BASALT_VERSION` / `BASALT_ARCHIVE_SHA256` | the release that is installed, pinned |
+| `CONTEXT` / `KV` / `PLE_IO` / `REASONING_EFFORT` | engine settings written into `basalt_config.json` |
+| `HOST` / `PORT` / `API_KEY` | serving |
+| `EMU_CARD_MIB` / `EMU_RESERVE_MIB` | the 16 GB budget for `make emu` |
+| `MIN_FREE_GB` / `MIN_FREE_SETUP_GB` | launch and setup abort below these |
 
-## Gotchas learned the hard way (2026-12-12, verified on Strata 0.2.29)
-
-1. **`apt-get update` first** — fresh RunPod containers have empty package lists.
-2. **`mmproj-BF16.gguf` is required even with `--vision off`** — Strata's completeness
-   check refuses the folder without it. `make model` fetches it via `strata downloads add`.
-3. **Strata creates ~21 GB at launch** (prepared trunk `trunk40-*.gguf` + pack) — this is
-   what filled the old 60 GB pod. Not a copy of your GGUFs; your files stay where they are.
-4. **`--listen 127.0.0.1` is rejected** ("no longer an address of this computer").
-   Use `--access local` — Strata then binds loopback only (verified via `ss`).
-5. **`--family qwen` prefix-matches the wrong family** (Qwen3.8-Flash-Next). Use the exact
-   `qwen4-35b-a3b`; get exact ids from `strata scan --output json`.
-6. **DFlash2 does not exist for Qwen4** — MTP is the only drafter. `--drafting mtp`.
-7. **`reasoning_effort` must never be `medium`** — Qwen4's template rejects it (HTTP 400).
-   `high` / `low` / `xhigh` / `off` all fine.
-8. **`memory.current` includes page cache** — judge RAM pressure by `anon` in
-   `memory.stat`, not `memory.current`.
-9. **`free`/`nproc` report the host** — use cgroup files (preflight prints them).
-10. llama.cpp A/B flags (`--moe-cache-mib` etc.) are **unverified** on this build —
-    see the caveat in `scripts/08-llamacpp-ab.sh`.
-
-## Measured reference (RTX A4000, 15352 MiB VRAM, 8.5 cores, 2026-12-12)
-
-- Decode: 68 tok/s cold first call → **~105 tok/s warm** (MTP drafting)
-- Steady state: GPU 14.4/15.35 GiB, RAM ~22 GB anon, disk 54/100 GB
-- Shakedown includes a live speed measurement on every run
+One-off experiments take engine flags without a config change:
+`EXTRA_FLAGS='--drafter mtp' make launch`.
 
 ## After setup: human test
 
@@ -88,22 +73,23 @@ lets strangers spend the GPU budget. The API key is the second gate, not the fir
 mkdir -p ~/repos/scratch && cd ~/repos/scratch && opencode
 ```
 
-Ask it to create a small file and run a shell command on it. Both tool calls must execute.
-This is the one integration API tests cannot fully cover.
+Ask it to create a small file and run a shell command on it. Both tool calls must execute. This is
+the one integration API tests cannot fully cover.
 
 ## Files
 
 ```
 config.env                  all knobs
 Makefile                    orchestrates everything
-scripts/preflight.sh        read-only hardware/disk checks
+scripts/preflight.sh        read-only checks: GPU, driver, glibc, cuBLAS, cgroup limits, disk, port
 scripts/01-deps.sh          apt + pip + hf CLI
-scripts/02-install-engines.sh  Strata + OpenCode + bashrc entries
-scripts/03-build-llamacpp.sh   CUDA build (-j8, four targets)
-scripts/04-download-model.sh   hf download + strata scan + missing-file fetch
-scripts/05-config.sh        opencode.json + bashrc
-scripts/06-launch.sh        tmux launch + readiness wait + disk guard
-scripts/07-shakedown.sh     id / auth / speed / tool-call verification
-scripts/08-llamacpp-ab.sh   optional A/B engine (unverified flags, guarded)
+scripts/02-install-engines.sh  Basalt release archive + .venv + basalt doctor; OpenCode; bashrc entries
+scripts/03-download-model.sh   hf download + size and sha256 gates
+scripts/04-config.sh        basalt_config.json + key file + opencode.json
+scripts/05-launch.sh        tmux launch (native or EMU_16GB=1), flag gate, readiness wait
+scripts/06-shakedown.sh     id / auth / loopback bind / decode + prompt speed / tool round trip
+scripts/07-bench.sh         basalt-bench: standard | hardware | community
+scripts/stop.sh             stop the server and confirm the GPU is released
 scripts/status.sh           one-screen report
+scripts/needle.py           three codes hidden in a long prompt; decode rate with the window full
 ```

@@ -5,8 +5,12 @@ cd "$(dirname "$0")/.." && source ./config.env
 
 echo "== apt (update first: fresh containers have empty package lists) =="
 apt-get update -qq
-apt-get install -y tmux pciutils build-essential cmake curl libcurl4-openssl-dev git python3-pip \
-  || apt-get install -y tmux pciutils build-essential cmake curl libcurl4-openssl-dev git
+apt-get install -y tmux curl ca-certificates git pciutils procps iproute2 \
+  || apt-get install -y tmux curl ca-certificates git pciutils
+# Basalt's server ships its own Python requirements in a venv; the venv module is the one apt piece it needs.
+apt-get install -y python3-venv 2>/dev/null \
+  || apt-get install -y python3.12-venv 2>/dev/null \
+  || echo "NOTE: no python3-venv package installed — 'make engines' falls back to pip's virtualenv."
 
 echo "== pip bootstrap (only if missing) =="
 if ! python3 -m pip --version >/dev/null 2>&1; then
