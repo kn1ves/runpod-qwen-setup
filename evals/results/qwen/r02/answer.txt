@@ -1,0 +1,133 @@
+# Code Review: `cache.py`
+
+**Verdict: do not merge as-is.** The file is small but contains one crash-level concurrency bug, a design flaw that can permanently disable the cache after it fills, and a wrong clock choice. Details below, ordered by severity.
+
+---
+
+## Critical
+
+### 1. `get()` can crash with `KeyError` under concurrent access — lines 12–20 (esp. 17–18)
+
+**Problem:** The class docstring (line 5) promises a "Thread-safe TTL cache", but there is no locking anywhere. The expiry check in `get()` is a check-then-act race:
+
+```python
+entry = self._data.get(key)      # T1 and T2 both read the same expired tuple
+if time.time() > expires_at:
+    del self._data[key]          # T1 deletes; T2 now raises KeyError
+```
+
+Two threads reading the same expired key concurrently both pass the expiry check; whichever calls `del` second raises an unhandled `KeyError`. Individual dict operations are atomic under CPython's GIL, but compound sequences like this are not — and on free-threaded builds (3.13+ no-GIL) even individual operations are no longer guaranteed safe without synchronization.
+
+**Fix:** Add a lock and hold it across the whole check-and-delete:
+
+```python
+import threading
+
+def __init__(self, ttl_seconds=300, max_size=1000):
+    ...
+    self._lock = threading.Lock()
+
+def get(self, key):
+    with self._lock:
+        entry = self._data.get(key)
+        if entry is None:
+            return None
+        value, expires_at = entry
+        if time.monotonic() > expires_at:
+            del self._data[key]
+            return None
+        return value
+```
+
+(If you decide the cache is *not* meant to be thread-safe, the alternative is to delete the claim from the docstring — but then this `KeyError` race still exists for any concurrent caller and must be fixed regardless.)
+
+---
+
+## Major
+
+### 2. `set()` size check is racy — lines 23–24
+
+**Problem:** Same missing-lock issue: `if len(self._data) >= self.max_size:` followed by `self._data[key] = ...` is a TOCTOU race. Concurrent writers can all pass the check and insert simultaneously, so `max_size` is silently exceeded, violating the documented "maximum size" guarantee.
+
+**Fix:** Covered by the same `threading.Lock` from problem 1 — wrap the entire body of `set()` in `with self._lock:`.
+
+### 3. `set()` silently drops writes when full — the cache can freeze permanently — lines 23–24
+
+**Problem:** When the cache is full, new writes are silently discarded (no return value, no signal). Two compounding consequences:
+
+- Expired entries are only removed when their key is `get()` (problem 5), so a workload that writes many keys but rarely reads them will have `len(self._data) >= max_size` forever, and **every subsequent `set()` becomes a no-op**. The cache stops functioning entirely after its first fill.
+- The gate also blocks **updates to existing keys**: if the key is already in a full cache, `len(...) >= max_size` is still true, so you can't even refresh an existing entry's value/TTL.
+
+**Fix:** Evict instead of dropping. Minimal version — purge expired entries and evict the soonest-to-expire (or least-recently-used) entry when still full, and allow overwrites:
+
+```python
+def set(self, key, value):
+    with self._lock:
+        now = time.monotonic()
+        expired = [k for k, (_, exp) in self._data.items() if now > exp]
+        for k in expired:
+            del self._data[k]
+        if key not in self._data and len(self._data) >= self.max_size:
+            victim = min(self._data, key=lambda k: self._data[k][1])
+            del self._data[victim]
+        self._data[key] = (value, now + self.ttl)
+```
+
+If eviction order matters (LRU), back the dict with `collections.OrderedDict` and use `move_to_end()` on hit + `popitem(last=False)` for eviction. The expired-sweep above is O(n) per write; only maintain a heap if write throughput demands it.
+
+### 4. Uses `time.time()` instead of `time.monotonic()` — lines 17 and 25
+
+**Problem:** Wall-clock time can jump: NTP corrections, manual clock changes, VM suspend/resume. A backward jump makes entries live arbitrarily longer than the TTL (a minor security concern if cached values are tokens/credentials); a forward jump expires the whole cache at once. TTL is a duration and must be measured against a monotonic clock.
+
+**Fix:** Replace both `time.time()` calls with `time.monotonic()`. Only differences are compared, so the undefined epoch doesn't matter.
+
+### 5. Expired entries are never reclaimed except on `get()` — lines 17–18
+
+**Problem:** There is no sweep or eviction of expired entries; they linger in `_data` until their exact key is read. This wastes memory up to `max_size` and, critically, keeps `len(self._data)` inflated so `set()` keeps rejecting writes (problem 3). The cache's stated bound ("maximum size") is really "maximum size including garbage".
+
+**Fix:** Addressed by the purge/eviction in problem 3's fix. Optionally add a `purge_expired()` method or a periodic sweep for long-lived caches.
+
+---
+
+## Minor
+
+### 6. No input validation in `__init__` — lines 7–9
+
+**Problem:** `max_size=0` or negative makes `set()` a permanent silent no-op; `ttl_seconds <= 0` creates entries that are expired on arrival; non-numeric arguments surface as confusing `TypeError`s deep inside `set()`/`get()` instead of at construction.
+
+**Fix:**
+
+```python
+if ttl_seconds <= 0:
+    raise ValueError("ttl_seconds must be positive")
+if max_size <= 0:
+    raise ValueError("max_size must be positive")
+```
+
+### 7. `get()` conflates "missing" with "expired" and has no default — lines 12–20
+
+**Problem:** Callers cannot distinguish a cache miss from an expired entry, and there's no `default` parameter (contrast with `dict.get`). Also, `get()` performing a deletion is a hidden side effect that surprises callers expecting a pure read.
+
+**Fix:** Add `default=None` and document the expiry behavior. If callers need to distinguish miss from expiry, return a sentinel or add a separate `peek()`/`get_or_none()`; at minimum, document that `get()` may mutate the cache.
+
+### 8. Missing standard cache API — class level
+
+**Problem:** No `__len__`, `__contains__`, `delete(key)`, or `clear()`. `key in cache` doesn't work, which callers will reasonably expect, and there's no way to explicitly invalidate an entry.
+
+**Fix:** Add the dunder/methods; note `__contains__` should treat expired entries as absent (check expiry under the lock).
+
+### 9. `ttl` and `max_size` are public mutable attributes — lines 8–9
+
+**Problem:** Any caller can set `cache.max_size = 0` or `cache.ttl = -5` mid-flight, breaking invariants with no error (and racing with in-flight operations under concurrency).
+
+**Fix:** Store as `_ttl`/`_max_size` and expose read-only `@property` accessors, or at least document them as constructor-only.
+
+---
+
+## Notes
+
+- **Security:** beyond problem 4's clock-dependence, no security issues (no deserialization, no eval, no path handling).
+- **Performance:** `get`/`set` are O(1), which is fine; the O(n) expired-sweep in the proposed fix is only triggered when the cache is full.
+- The `entry is None` sentinel in `get()` is safe here (values are wrapped in tuples, so a cached `None` value round-trips correctly) — not a bug, but worth a comment since it's a classic footgun in similar code.
+
+Fixing problems 1–5 is required before merge; 6–9 are strongly recommended.

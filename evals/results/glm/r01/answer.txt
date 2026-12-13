@@ -1,0 +1,130 @@
+# Code Review: `users_api.py`
+
+Single Flask endpoint (`search_users`) querying SQLite for users and their orders. Verdict: **block merge** — there is a critical SQL injection and several major correctness/performance issues.
+
+---
+
+## Critical
+
+### 1. SQL injection via f-string interpolation — `search_users`, lines 14–16
+```python
+f"SELECT id, name, email FROM users WHERE name LIKE '%{name}%'"
+```
+The raw query parameter is interpolated directly into SQL. An attacker can change the query's meaning: `?name=%' OR 1=1 --` dumps every user, and `?name=%' UNION SELECT sql, sql, sql FROM sqlite_master --` exfiltrates schema/data. (Python's `sqlite3` only allows one statement per `execute`, so stacked queries are blocked — but `UNION`/`OR` exfiltration is fully possible.) Note the irony that line 20 (orders query) uses parameters correctly.
+
+**Fix:** parameterize, and escape `LIKE` wildcards while you're at it (fixes issue #8 too):
+```python
+def escape_like(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+rows = conn.execute(
+    "SELECT id, name, email FROM users WHERE name LIKE ? ESCAPE '\\'",
+    (f"%{escape_like(name)}%",),
+).fetchall()
+```
+
+---
+
+## Major
+
+### 2. Blanket `except Exception` returns `200 []` — `search_users`, lines 27–28
+Any failure — missing table, locked DB, a typo in a column name — is silently converted to a successful-looking empty result. Clients can't distinguish "no matches" from "server broken", and nothing is logged, so the bug is undetectable in production. Worst case for correctness: under SQLite lock contention the endpoint quietly returns wrong data instead of an error.
+
+**Fix:** catch the specific exception, log it, and return an error status:
+```python
+except sqlite3.Error:
+    app.logger.exception("user search failed")
+    return jsonify({"error": "internal server error"}), 500
+```
+
+### 3. Empty/missing `name` returns the entire user table — `search_users`, line 11 + line 15
+`name` defaults to `""`, producing `LIKE '%%'`, which matches everything. A bare `GET /api/users/search` dumps all users with their emails and order history — an unauthenticated bulk PII leak and a full-table scan.
+
+**Fix:** make the parameter required and bounded:
+```python
+name = request.args.get("name", "").strip()
+if not name:
+    return jsonify({"error": "'name' query parameter is required"}), 400
+if len(name) > 100:
+    return jsonify({"error": "'name' too long"}), 400
+```
+
+### 4. No authentication/authorization; PII exposed — endpoint level, line 9
+The route serves emails and order totals with no auth decorator. Unless this sits behind an auth gateway, anyone can enumerate customer PII (and the wildcard behavior from #3 makes enumeration trivial).
+
+**Fix:** add the project's auth decorator (e.g. `@require_auth`) before this merges, or strip email/orders from the response until authorization exists.
+
+### 5. N+1 queries — `search_users`, lines 18–21
+One orders query per matched user. With N users this is N+1 round trips and N result-set materializations; latency grows linearly even though the data needs one query.
+
+**Fix:** after fetching the page of users (see #6), fetch all orders in one go — safe, since only placeholders are interpolated:
+```python
+ids = [r[0] for r in rows]
+placeholders = ",".join("?" * len(ids))
+orders = conn.execute(
+    f"SELECT user_id, id, total_cents FROM orders WHERE user_id IN ({placeholders})",
+    ids,
+).fetchall()
+# group by user_id in Python
+```
+
+### 6. Unbounded result sets — `search_users`, lines 14–16 and 19–21
+Neither query has a `LIMIT`, and both use `fetchall()`. A broad term (or `%`, pre-fix) can return thousands of users each with thousands of orders: huge JSON payloads, memory spikes, an easy DoS vector.
+
+**Fix:** paginate users and cap orders:
+```python
+limit = min(request.args.get("limit", 20, type=int) or 20, 50)
+offset = max(request.args.get("offset", 0, type=int) or 0, 0)
+# add "LIMIT ? OFFSET ?" to the users query
+```
+
+---
+
+## Minor
+
+### 7. Relative DB path; SQLite silently creates an empty DB — line 6
+`DB = "shop.db"` resolves against the process CWD. Run from the wrong directory, `sqlite3.connect` happily creates a fresh empty file; the query then throws, and (combined with #2) the endpoint returns fake empty results instead of failing loudly.
+
+**Fix:** anchor the path to the app and let errors surface (they will, once #2 is fixed):
+```python
+import os
+DB = os.path.join(app.root_path, "shop.db")
+```
+
+### 8. `LIKE` wildcards not escaped — line 15
+Even after parameterizing, a user-supplied `%` or `_` matches everything (e.g. `?name=%25` is equivalent to the empty search in #3). The `ESCAPE '\\'` clause + `escape_like()` helper in the fix for #1 resolves this.
+
+### 9. Concurrency: no lock timeout / WAL consideration — line 12
+`sqlite3.connect(DB)` uses the default 5s→0 behavior depending on driver defaults and busy handling; under concurrent writes (Flask is threaded by default) readers can hit `database is locked`, which today masquerades as "no results" via #2.
+
+**Fix:** `sqlite3.connect(DB, timeout=5)` and enable WAL (`PRAGMA journal_mode=WAL`) at startup; errors that remain will now 500 with a log entry instead of lying.
+
+### 10. Nondeterministic ordering — line 15
+No `ORDER BY`, so result order is arbitrary and may shift between calls — bad for clients and for tests. **Fix:** add `ORDER BY u.name` (or `id`).
+
+### 11. Positional tuple access — lines 18–24
+`r[0]`, `r[1]`, `o[1]` are fragile; any column reorder silently swaps fields. **Fix:** `conn.row_factory = sqlite3.Row` and use `r["email"]` etc.
+
+### 12. No entrypoint / deployment guard — file level
+No `if __name__ == "__main__":` block and no comment on how this is served. If someone runs it with the dev server and `debug=True`, the injection in #1 becomes a path to code execution. **Fix:** add an explicit `app.run(debug=False)` guard, or document the production WSGI setup (gunicorn/uwsgi).
+
+---
+
+## Summary
+
+| # | Severity | Location | Issue |
+|---|----------|----------|-------|
+| 1 | Critical | lines 14–16 | SQL injection via f-string |
+| 2 | Major | lines 27–28 | All errors swallowed → `200 []` |
+| 3 | Major | line 11/15 | Empty `name` dumps whole table |
+| 4 | Major | line 9 | No auth on PII-returning endpoint |
+| 5 | Major | lines 18–21 | N+1 queries |
+| 6 | Major | lines 14–21 | No pagination / unbounded results |
+| 7 | Minor | line 6 | Relative DB path, silent empty DB |
+| 8 | Minor | line 15 | LIKE wildcards unescaped |
+| 9 | Minor | line 12 | No SQLite lock timeout / WAL |
+| 10 | Minor | line 15 | No deterministic ordering |
+| 11 | Minor | lines 18–24 | Positional tuple access |
+| 12 | Minor | file level | No entrypoint / debug guard |
+
+Minimum bar for merge: fix #1–#4 (#1 and #2 can land in the same small change); #5–#6 should follow immediately as they're cheap to do alongside the rewrite of this handler.

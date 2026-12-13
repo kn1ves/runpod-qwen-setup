@@ -1,0 +1,47 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": true
+  }
+ ],
+ "quality": 4,
+ "false_positives": [
+  {
+   "claim": "#2: 'In a loop/long-lived process this exhausts file descriptors'",
+   "why": "Overstated. The leak itself is real, but in CPython `fh` and `conn` are locals that are released (and closed) when the frame is destroyed on return or once the traceback is cleared, so repeated calls do not accumulate descriptors. The genuine cost is non-deterministic cleanup and the exception path, which the review otherwise describes correctly."
+  },
+  {
+   "claim": "#3: 'the tool fails 100% of the time in its primary use case'",
+   "why": "Unsupported. The code under review is an import function and the schema may legitimately be owned elsewhere (migrations). The conditional claim (no such table on a fresh DB) is correct, but the inevitability and severity are asserted without evidence, and the review itself hedges this two paragraphs later."
+  },
+  {
+   "claim": "#7: line_num 'counts lines even when a row was skipped or would have failed'",
+   "why": "Not applicable to this code: no rows are skipped, and a failing row raises before the print statement is reached. The substantive points (header adds 1; multi-line quoted fields inflate the count) are correct."
+  },
+  {
+   "claim": "#10: use BEGIN IMMEDIATE 'to avoid the deferred-lock upgrade race'",
+   "why": "Generic advice that does not apply here. The transaction's first statement is already an INSERT, so the write lock is acquired up front under the busy timeout; there is no read-then-upgrade sequence that could yield SQLITE_BUSY_SNAPSHOT in this code."
+  },
+  {
+   "claim": "#4: 'BOM \u2014 see #7'",
+   "why": "Wrong cross-reference: the BOM discussion is in #5; #7 is the row-count issue. Trivial, but a slip."
+  },
+  {
+   "claim": "Verdict: 'The merge blocker is #1 combined with #5'",
+   "why": "Mis-paired: #5 (encoding/BOM) typically fails on the very first row, leaving nothing committed; only a mid-file decode error causes a partial import. #4 (row validation) is the failure mode that actually combines with #1. The conclusion (partial commit on mid-file failure) is still correct."
+  }
+ ],
+ "judge_wall_s": 323.2
+}

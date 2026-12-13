@@ -1,0 +1,39 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": true
+  }
+ ],
+ "quality": 4,
+ "false_positives": [
+  {
+   "claim": "#9: \"sqlite3.connect(DB) uses the default 5s->0 behavior ...\" with fix \"sqlite3.connect(DB, timeout=5)\"",
+   "why": "Python's sqlite3.connect() already defaults to timeout=5.0 (a 5 s busy timeout), so there is no missing-lock-timeout problem and the proposed fix is a no-op; the description of the default behavior is garbled. Only the WAL suggestion has any effect."
+  },
+  {
+   "claim": "#12: \"If someone runs it with the dev server and debug=True, the injection in #1 becomes a path to code execution.\"",
+   "why": "Misleading. The SQL injection only permits data exfiltration through a single SELECT (the review itself notes stacked queries are blocked by sqlite3). Code execution would come from the separately enabled Werkzeug debugger console (PIN-protected), which this handler cannot even trigger because every exception is caught and answered with 200. Also, a route module lacking __main__ is normal for WSGI deployment, not a defect."
+  },
+  {
+   "claim": "#6 fix: \"limit = min(request.args.get(\"limit\", 20, type=int) or 20, 50)\" caps the result size",
+   "why": "Negative values pass through: ?limit=-1 gives min(-1, 50) = -1, and SQLite treats a negative LIMIT as unlimited, so the proposed DoS protection is bypassable. It needs a lower bound, e.g. max(..., 1)."
+  },
+  {
+   "claim": "#10 fix: \"add ORDER BY u.name (or id)\"",
+   "why": "Minor: the query has no table alias 'u', so the suggested clause is a syntax error as written against this code; it should be ORDER BY name."
+  }
+ ],
+ "judge_wall_s": 87.0
+}

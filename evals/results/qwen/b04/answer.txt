@@ -1,0 +1,7 @@
+The bug is obvious: `0.29` is stored in binary floating-point as a value slightly less than 0.29, so `0.29 * 100 = 28.999999999999996`, and `int()` truncates this to `28`. First, let's verify the failure:
+Confirmed. The fix: round instead of truncating.
+All tests pass. 
+
+**Root cause:** `to_cents` used `int(amount * 100)`, which truncates. Since `0.29` can't be represented exactly in binary floating point, `0.29 * 100` evaluates to `28.999999999999996`, and truncation dropped it to `28` cents.
+
+**Fix** (in `app/money.py`): replaced `int()` with `round()`, which corrects the tiny floating-point error and yields the right cent value (`round(28.999999999999996) == 29`). Whole-euro and typical-price conversions are unaffected, and `python3 -m pytest -q` now reports 3 passed.

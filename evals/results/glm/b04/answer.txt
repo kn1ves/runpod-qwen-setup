@@ -1,0 +1,12 @@
+Classic floating-point truncation bug. Let me confirm with the test run first:
+Confirmed — reproduces the reported symptom. **Root cause:** `0.29` can't be represented exactly in binary floating point; the stored value is slightly below `0.29`, so `0.29 * 100` evaluates to `28.999999999999996`. `int()` truncates toward zero, yielding 28 instead of 29.
+
+The fix is to round to the nearest cent rather than truncate:
+All 3 tests pass.
+
+**Summary:**
+- **Symptom:** `to_cents(0.29)` returned 28 instead of 29.
+- **Root cause:** Binary floating point can't represent `0.29` exactly — the closest double is slightly less than `0.29`, so `0.29 * 100` computes to `28.999999999999996`. Using `int()` truncates toward zero, chopping off the fractional part.
+- **Fix:** In `app/money.py`, replaced the truncating `int(amount * 100)` with `round(amount * 100)`, which rounds to the nearest cent and is correct for all inputs in the suite (including the exact cases like `99.99 → 9999`).
+
+Only `app/money.py` was changed; nothing under `tests/` was touched.

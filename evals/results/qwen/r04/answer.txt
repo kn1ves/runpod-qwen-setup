@@ -1,0 +1,121 @@
+# Code review — `ratelimit.py`
+
+The core sliding-window-log algorithm (prune → check → record) is logically correct, but the file has two critical security flaws, a concurrency race, a deployment-model bug, and several minor issues. All line numbers refer to the current 18-line file.
+
+---
+
+## Critical
+
+### 1. Rate limit is trivially bypassable via spoofed `X-Forwarded-For`
+- **Severity:** critical
+- **Location:** `allow()`, line 11
+- **Why it's wrong:** `request.headers.get("X-Forwarded-For", request.remote_addr)` trusts a header the client fully controls. An attacker sends `X-Forwarded-For: <anything>` and gets a fresh bucket per request, so the limiter never fires — the module's entire security purpose is defeated. Even behind a real proxy, `X-Forwarded-For` is a comma-separated list (`"client, proxy1, …"`), so the raw string is an unstable key, and an attacker appending `, random` gets a new bucket even if the header is otherwise legitimate.
+- **Fix:** Never derive client identity from raw client headers. Put Werkzeug's `ProxyFix` in front of the app with your deployment's trusted proxy count, then key on `request.remote_addr`:
+  ```python
+  from werkzeug.middleware.proxy_fix import ProxyFix
+  app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)  # num_proxies your topology
+  ...
+  key = request.remote_addr
+  ```
+  If you must parse XFF yourself, only do so when the immediate peer is a trusted proxy, and extract the correct entry with `.strip()`.
+
+### 2. Unbounded memory growth → remote DoS
+- **Severity:** critical
+- **Location:** `_hits` (line 7), `allow()` line 13
+- **Why it's wrong:** Nothing is ever evicted. Two leaks compound: (a) every unique key ever seen stays in the dict forever — once a client goes quiet its hit list is never pruned again; (b) combined with issue 1 (or with a botnet / spoofed source addresses), an attacker can create millions of keys each holding up to 100 timestamps, growing the heap until the gateway process is OOM-killed. This is remotely triggerable, unauthenticated resource exhaustion.
+- **Fix:** Add eviction. Track a last-seen time per key and sweep stale entries (background thread, or amortized sweep on access), and/or cap the dict size:
+  ```python
+  # key -> (last_hit, deque_of_timestamps); drop keys idle > WINDOW_SECONDS
+  ```
+  Alternatively move state to Redis with per-key TTLs / sorted sets (this also fixes issue 4).
+
+---
+
+## Major
+
+### 3. Check-then-act race: limit is routinely exceeded under concurrency
+- **Severity:** major
+- **Location:** `allow()`, lines 13–17
+- **Why it's wrong:** `setdefault`, slice assignment, `len()` and `append` are each atomic under the GIL, but the compound sequence is not. Two concurrent requests can both observe `len(hits) == LIMIT - 1` and both append, so the bucket overshoots by up to the number of concurrent workers/threads — exactly under the load the limiter exists for (Flask apps typically run threaded). On free-threaded Python (PEP 703) even the dict operations are no longer safe.
+- **Fix:** Serialize the critical section:
+  ```python
+  import threading
+  _lock = threading.Lock()
+
+  def allow():
+      ...
+      with _lock:
+          hits = _hits.setdefault(key, [])
+          hits[:] = [t for t in hits if t > now - WINDOW_SECONDS]
+          if len(hits) >= LIMIT:
+              return False
+          hits.append(now)
+      return True
+  ```
+  (Or use an atomic shared-store operation — see issue 4.)
+
+### 4. State is per-process: multi-worker deployments multiply the effective limit
+- **Severity:** major
+- **Location:** `_hits` (line 7)
+- **Why it's wrong:** `_hits` is module-global, so each gunicorn/uwsgi worker (or pod/instance) enforces its own 100 req/60 s. With N workers the effective global limit is N × 100, and any restart silently resets all state. For a gateway, the documented "100 req / 60 s per client" is presumably meant globally.
+- **Fix:** Either (a) store state in a shared backend — Redis sorted set with `ZREMRANGEBYSCORE` + `ZCARD` + `ZADD` executed atomically (Lua script or transaction); or (b) explicitly document the per-worker semantics and size the constant accordingly (`LIMIT // num_workers`).
+
+---
+
+## Minor
+
+### 5. Wall-clock time instead of monotonic
+- **Severity:** minor
+- **Location:** `allow()`, line 12
+- **Why it's wrong:** `time.time()` can jump (NTP step, manual adjustment, VM suspend/resume). A forward jump prunes still-valid hits and over-admits; a backward jump freezes the window so old hits are never pruned and legitimate clients are denied for the duration of the skew.
+- **Fix:** `now = time.monotonic()` — one-word change, strictly safer here since the values are only compared against each other.
+
+### 6. Degenerate key values create shared buckets
+- **Severity:** minor
+- **Location:** `allow()`, line 11
+- **Why it's wrong:** `headers.get` returns `""` when the header is *present but empty* (the default is only used when the header is absent), so all such clients share the key `""` — one noisy client denies everyone. Likewise `request.remote_addr` can be `None` on some servers/test clients, and every such request then shares the key `None`.
+- **Fix:** Normalize and fall back:
+  ```python
+  key = request.headers.get("X-Forwarded-For") or request.remote_addr or "unknown"
+  ```
+  (After fixing issue 1, this collapses to `request.remote_addr`, which you should guarantee is non-None.)
+
+### 7. API design: implicit Flask coupling, untestable, hidden side effects
+- **Severity:** minor
+- **Location:** lines 3, 7, 10
+- **Why it's wrong:** `allow()` takes no arguments, reads the global `request`, and mutates a module global. It cannot be unit-tested without a request context, cannot be reused for non-HTTP callers (jobs, CLI), cannot carry per-route limits, and the name `allow()` does not convey that calling it *consumes* budget. Multiple independent limits would require further global surgery.
+- **Fix:** Make the core a plain class and keep a thin Flask wrapper:
+  ```python
+  class SlidingWindowLimiter:
+      def __init__(self, limit=LIMIT, window=WINDOW_SECONDS): ...
+      def allow(self, key: str, now: float | None = None) -> bool: ...
+  ```
+  Inject the clock for tests; rename the Flask-facing helper (e.g. `allow_request()`) so the side effect is visible at call sites.
+
+### 8. Per-request O(n) list rebuild
+- **Severity:** minor
+- **Location:** `allow()`, line 14
+- **Why it's wrong:** `hits[:] = [t for t in hits if ...]` allocates a fresh list on every request. It's fine at `LIMIT = 100`, but it's pure churn at gateway QPS (GC pressure, and it fights the GIL under load).
+- **Fix:** Use `collections.deque` and pop from the front while stale — amortized O(1) per hit, no allocation:
+  ```python
+  cutoff = now - WINDOW_SECONDS
+  while hits and hits[0] <= cutoff:
+      hits.popleft()
+  ```
+
+---
+
+## Summary
+
+| # | Severity | Issue |
+|---|----------|-------|
+| 1 | critical | XFF spoofing bypasses the limiter entirely |
+| 2 | critical | Unbounded `_hits` growth → OOM DoS |
+| 3 | major | Check-then-act race overshoots the limit |
+| 4 | major | Per-process state multiplies the limit across workers |
+| 5 | minor | `time.time()` not monotonic |
+| 6 | minor | Empty/`None` keys collapse distinct clients into one bucket |
+| 7 | minor | Global-state, request-coupled, untestable API |
+| 8 | minor | Per-request list rebuild; use `deque` |
+
+Issues 1 and 2 should block the merge; issue 3 should be fixed with a lock (or a shared atomic store, which also resolves 4). No files were modified for this review.

@@ -1,0 +1,39 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": true
+  }
+ ],
+ "quality": 4,
+ "false_positives": [
+  {
+   "claim": "request.get_json() returns None when the Content-Type isn't JSON or the body fails to parse, so body[\"user_id\"] raises TypeError -> 500 (item 6, rated Major)",
+   "why": "Wrong for Flask defaults: with silent=False a non-JSON Content-Type raises an HTTP error (415 UnsupportedMediaType on Flask >=2.1, 400 BadRequest on older) and a parse failure raises BadRequest (400); Flask returns these as normal HTTP error responses, not None and not a 500. get_json() returns None only with silent=True (or a literal `null` body). The sub-claims about array/string bodies (TypeError) and a dict-valued email (sqlite3.InterfaceError) are correct, but the headline mechanism is not."
+  },
+  {
+   "claim": "An empty body `{}` wipes both display_name and email to NULL (item 4)",
+   "why": "`{}` has no `user_id`, so body[\"user_id\"] raises KeyError before the UPDATE runs; nothing is wiped (it is a 500). Minor, but the stated data-loss path does not exist. The missing-field->NULL claim for bodies that do contain user_id is correct."
+  },
+  {
+   "claim": "Connection leak on exceptions: the skipped conn.close() leaves the implicit transaction open holding a write lock until GC, cascading into more 'database is locked' errors (item 7, rated Major)",
+   "why": "Overstated. In CPython the conn local is released as soon as the exception unwinds the frame (Flask drops the exception after logging it) and sqlite3's deallocator rolls back and closes it; an UPDATE that failed to acquire the lock also holds no write lock. try/finally is still the right pattern, but this is not a persistent leak or a lock-cascade risk in this code."
+  },
+  {
+   "claim": "Race fix: 'prefer write-through from update_profile over invalidate-then-refill' (item 10)",
+   "why": "Misleading as a fix for the race it describes: write-through has exactly the same interleaving (GET reads old row -> UPDATE commits and writes the new value to CACHE -> GET overwrites CACHE with its stale snapshot). Closing the window needs the GET to hold the per-key lock across both the DB read and the cache fill, with the UPDATE's cache write under the same lock; the review only says to 'serialize cache fill'."
+  }
+ ],
+ "judge_wall_s": 110.6
+}

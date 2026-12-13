@@ -1,0 +1,15 @@
+The bug is clear: `rename` updates the DB but doesn't touch the in-memory cache, so `get` keeps returning the stale cached entry forever. Let me confirm with a test run, then fix it.
+Confirmed. Root cause: `rename` writes to the DB but leaves the stale cached record in place. Fix: invalidate the cache entry so the next `get` reloads from the DB.
+All tests pass (2 passed).
+
+**Root cause:** In `app/store.py`, `UserStore` caches records fetched via `get()`, but `rename()` only updated the database (`self._db.update_user(...)`) without invalidating the cached entry. Subsequent `get()` calls kept hitting the stale cache, so reads returned the old name forever — exactly as reported in `issue.md`.
+
+**Fix:** Invalidate the cache entry after the DB update in `rename()`:
+
+```python
+def rename(self, user_id, name):
+    self._db.update_user(user_id, {"name": name})
+    self._cache.pop(user_id, None)
+```
+
+Now after a rename, the next `get()` reloads the fresh record from the database. No changes were made under `tests/`.

@@ -1,0 +1,27 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": false
+  }
+ ],
+ "quality": 4,
+ "false_positives": [
+  {
+   "claim": "Pruning empties the per-key timestamp lists but never deletes keys",
+   "why": "allow() only prunes the currently requesting key, and whenever pruning leaves hits empty, len(hits) < LIMIT holds so hits.append(now) immediately records a timestamp; idle keys are never pruned at all and retain their stale timestamps rather than empty lists. This misconception also makes the review's suggested inline fix (calling _hits.pop(key, None) if hits is empty after pruning, offered with 'and/or' a periodic sweep) both unable to evict idle keys and actively broken: popping key before hits.append(now) detaches the list so new or expired keys are never stored in _hits, completely disabling rate limiting."
+  }
+ ],
+ "judge_wall_s": 170.7
+}

@@ -1,0 +1,96 @@
+I've reviewed the file. It's a 30-line Flask user-search endpoint. Here's my full review — no files were modified.
+
+---
+
+# Code Review: `users_api.py`
+
+Scope: `search_users()` (lines 9–30) and module-level setup (lines 1–6). Issues grouped by severity.
+
+## 🔴 Critical
+
+### C1. SQL injection via f-string interpolation — lines 14–16
+```python
+f"SELECT id, name, email FROM users WHERE name LIKE '%{name}%'"
+```
+`name` comes straight from `request.args` and is pasted into the SQL text. An attacker can break out of the string literal. Payload like `' OR 1=1 --` produces `... LIKE '%' OR 1=1`, dumping every row; UNION-based payloads can exfiltrate other tables (credentials, payment data). This is the most serious defect and blocks merge on its own.
+
+**Fix:** Use a bound parameter and put the `%` wildcards in the *value*, not the SQL string:
+```python
+rows = conn.execute(
+    "SELECT id, name, email FROM users WHERE name LIKE ?",
+    (f"%{name}%",),
+).fetchall()
+```
+
+## 🟠 Major
+
+### M1. No authentication/authorization; exposes PII and financial data — lines 9–26
+Anyone can enumerate the entire user base and read `email` (PII) plus order `id`/`total_cents` (financial data). There is no auth, no field restriction, and no rate limiting.
+**Fix:** Require authentication (session/token), apply authorization, minimize returned fields to what the caller actually needs, and add rate limiting. If emails aren't required by the product, drop them from the response.
+
+### M2. N+1 query pattern — lines 18–21
+A separate `orders` query runs for *every* matched user. R users → R+1 round trips. With a broad search this explodes.
+**Fix:** Fetch orders in one shot. Either a `JOIN`:
+```python
+rows = conn.execute(
+    "SELECT u.id, u.name, u.email, o.id, o.total_cents "
+    "FROM users u LEFT JOIN orders o ON o.user_id = u.id "
+    "WHERE u.name LIKE ?", (f"%{name}%",),
+).fetchall()
+```
+then group by `u.id` in Python; or fetch users first and pull all their orders with a single `WHERE user_id IN (…)` using generated `?` placeholders.
+
+### M3. Unbounded result set + empty query matches everything (DoS) — lines 11, 14–16
+`name=""` yields `LIKE '%%'`, which matches **every** row, and there's no `LIMIT`. Combined with M2 this loads the whole table and fires one extra query per user → memory/CPU exhaustion. Also, a leading-wildcard `LIKE '%…%'` can't use an index (full table scan).
+**Fix:** Enforce a minimum query length and cap results:
+```python
+if len(name.strip()) < 2:
+    return jsonify({"error": "query too short"}), 400
+rows = conn.execute(
+    "SELECT id, name, email FROM users WHERE name LIKE ? LIMIT ?",
+    (f"%{name}%", 50),
+).fetchall()
+```
+Add pagination (limit/offset or cursor) for a real search API.
+
+### M4. Blanket `except Exception` returns HTTP 200 with `[]` — lines 27–28
+Catching *everything* (including programming bugs and connection failures) and returning an empty list with a 200 status means: clients can't distinguish "no results" from "server broke"; bugs are silently hidden; nothing is logged.
+**Fix:** Let a genuine empty result return `[]` naturally, and handle real failures explicitly with a proper status and logging:
+```python
+except sqlite3.Error:
+    app.logger.exception("user search failed")
+    return jsonify({"error": "search failed"}), 500
+```
+
+## 🟡 Minor
+
+### m1. LIKE wildcards in user input aren't escaped — lines 14–16
+Even after parameterizing, a search for `100%` or `a_b` still treats `%`/`_` as wildcards, producing wrong results.
+**Fix:** Escape the escape char first, then the wildcards, and declare `ESCAPE`:
+```python
+esc = name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+conn.execute(
+    "SELECT id, name, email FROM users WHERE name LIKE ? ESCAPE '\\'",
+    (f"%{esc}%",),
+)
+```
+
+### m2. Hardcoded relative DB path — line 6
+`DB = "shop.db"` is resolved against the process CWD, so behavior changes depending on where the app is launched.
+**Fix:** Load from config/env and use an absolute path (e.g. `os.environ["SHOP_DB"]` or Flask `app.config`).
+
+### m3. `connect()` sits outside the `try` — line 12
+If `sqlite3.connect(DB)` itself raises (missing/locked file), it propagates unhandled, while query errors are swallowed — inconsistent error handling. There's also no input-length validation on `name`.
+**Fix:** Move connection inside the `try`/`finally` (or use a context manager) and validate `name` length/type.
+
+### m4. Response shape & method explicitness — lines 9, 26
+Returning a bare list gives no room for pagination metadata (`total`, `next_cursor`). Also `@app.route` without `methods` relies on Flask defaults (GET/HEAD/OPTIONS); fine for search, but explicit is clearer.
+**Fix:** Consider `@app.route("/api/users/search", methods=["GET"])` and a structured envelope like `{"users": [...], "total": n}`.
+
+### m5. Concurrency / connection handling (design note)
+Per-request `sqlite3.connect` is acceptable for reads, but under high concurrency with any writers you can hit `database is locked`; the dev server is also single-threaded.
+**Fix:** For production, enable WAL mode and/or a small connection pool, and serve behind a real WSGI server.
+
+---
+
+**Merge recommendation:** Do not merge until **C1** is fixed (SQL injection). **M1–M4** should be addressed before this touches production; the minor items are worth a follow-up. The single highest-value change is parameterizing the query (C1) plus capping results (M3), which together remove the injection and the most acute DoS path.

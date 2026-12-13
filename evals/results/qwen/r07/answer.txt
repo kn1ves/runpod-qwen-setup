@@ -1,0 +1,81 @@
+I reviewed `orders_api.py` (14 lines, standalone). Here's the full review — nothing was modified.
+
+# Code Review: `orders_api.py` — `list_orders()`
+
+## Critical
+
+### C1. No input validation: `size=0` crashes, negative `size` dumps the whole table, negative `page` returns wrong data (lines 2–6)
+- **Why it's wrong:** `page` and `size` go straight from the caller into the query.
+  - `size=0` → `total // size` on line 14 raises `ZeroDivisionError`, crashing the request.
+  - `size<0` → SQLite treats a negative `LIMIT` as *no limit at all*, so the query returns **every row in `orders`** plus one `COUNT` query per row — unbounded memory/latency from a single request.
+  - `page<0` → SQLite silently treats a negative `OFFSET` as `0`, so the caller gets page 0's data while being told they got their requested page. Worse, `page=-1, size=-5` yields `OFFSET 5` with an unlimited `LIMIT`.
+- **Fix:** validate at the top of the function:
+  ```python
+  if not isinstance(page, int) or page < 0:
+      raise ValueError("page must be a non-negative integer")
+  if not isinstance(size, int) or size < 1 or size > 100:
+      raise ValueError("size must be between 1 and 100")
+  ```
+  (The `size > 100` cap also addresses issue M4 below.)
+
+## Major
+
+### M1. `total_pages` uses floor division — the last page is unreachable (line 14)
+- **Why it's wrong:** `total // size` truncates. With 10 orders and `size=3`, it reports 3 pages, but 4 exist; a client following `total_pages` never sees rows 10. Correct only when `total % size == 0`.
+- **Fix:** ceiling division:
+  ```python
+  "total_pages": (total + size - 1) // size   # or math.ceil(total / size)
+  ```
+
+### M2. Unstable sort: `ORDER BY created_at` alone gives non-deterministic pagination (line 5)
+- **Why it's wrong:** `created_at` is not unique (and likely stored at second granularity, so ties are common). For tied rows SQLite's ordering is arbitrary, so the same order can appear on two pages or be skipped entirely across pages. Pagination must have a total, deterministic order.
+- **Fix:** add a unique tiebreaker, e.g. `ORDER BY created_at DESC, id DESC`. (The missing `DESC` is also suspicious for an order listing — see m4.)
+
+### M3. N+1 queries: one `COUNT` per row inside the loop (lines 9–12)
+- **Why it's wrong:** for `size=100` this issues 101 queries per request. Each round-trip adds latency, and it scales linearly with page size — combined with C1's missing cap, this amplifies the DoS.
+- **Fix:** aggregate in a single query. Use `LEFT JOIN` so orders with zero items still appear (an `INNER JOIN` would silently drop them):
+  ```sql
+  SELECT o.id, o.total_cents, COUNT(i.id) AS item_count
+  FROM orders o
+  LEFT JOIN order_items i ON i.order_id = o.id
+  GROUP BY o.id, o.total_cents
+  ORDER BY o.created_at DESC, o.id DESC
+  LIMIT ? OFFSET ?
+  ```
+
+### M4. Unbounded `size` is a denial-of-service vector (lines 4–7)
+- **Why it's wrong:** even with a valid positive `size`, a caller can request `size=10_000_000`; the query fetches that many rows and (pre-M3-fix) runs that many `COUNT` queries.
+- **Fix:** enforce a maximum page size server-side (e.g., clamp to 100) rather than trusting the client — see C1's fix.
+
+## Minor
+
+### m1. Offset pagination degrades on large tables (lines 4–7)
+- **Why it's wrong:** `OFFSET n` forces the database to scan and discard `n` rows on every request, so deep pages get progressively slower.
+- **Fix:** acceptable for modest tables; if `orders` grows large, switch to keyset (cursor) pagination: `WHERE (created_at, id) < (?, ?) ORDER BY created_at DESC, id DESC LIMIT ?`.
+
+### m2. `COUNT` and the page query are separate statements — results can be inconsistent (lines 3–7)
+- **Why it's wrong:** concurrent inserts/deletes between the two queries (and between requests) can make `total_pages` disagree with the rows actually returned, and offset pagination drifts as rows shift.
+- **Fix:** run both queries in a single transaction/snapshot (e.g., `BEGIN` … `COMMIT`, or SQLite's snapshot isolation), and document that counts are approximate under concurrent writes.
+
+### m3. Likely missing indexes (lines 3–5, 11)
+- **Why it's wrong:** the schema isn't visible here, but `ORDER BY created_at` without an index on `orders(created_at)` means a full sort of the table per request, and `COUNT(*) ... WHERE order_id = ?` without an index on `order_items(order_id)` means a full scan per order.
+- **Fix:** verify/ensure indexes on `orders(created_at, id)` and `order_items(order_id)`.
+
+### m4. Sort direction is probably backwards (line 5)
+- **Why it's wrong:** `ORDER BY created_at` is ascending, so page 0 returns the *oldest* orders. An order listing almost always wants newest first. If this is intentional, fine; if not, it's a user-visible bug.
+- **Fix:** confirm intent; most likely `ORDER BY created_at DESC, id DESC`.
+
+### m5. Response contract is thin and undocumented (lines 8–14)
+- **Why it's wrong:** the response omits `total` and the effective `size`, so clients can't sanity-check results; whether `page` is 0- or 1-based is nowhere documented; an out-of-range `page` silently returns an empty list with the requested page echoed back; and `total_pages=0` for an empty table is ambiguous.
+- **Fix:** document the contract (indexing base, empty-table behavior) and include `total` (and optionally `size`) in the response body.
+
+### m6. Style/robustness nits (lines 8–13)
+- **Why it's wrong:** results are accessed positionally (`r[0]`, `r[1]`), which is fragile if the column list changes; the function has no docstring describing parameters, return shape, or error behavior, and no type hints.
+- **Fix:** use `sqlite3.Row` (or named columns) and unpack explicitly (`order_id, total_cents = r["id"], r["total_cents"]`); add a docstring and type hints, e.g. `def list_orders(conn: Connection, page: int, size: int) -> dict:`.
+
+## What's fine
+
+- SQL is fully parameterized — no injection risk; table/column names are not interpolated.
+- `fetchall()` is bounded by `LIMIT`, so no unbounded buffering there (once C1/M4 are fixed).
+
+**Summary:** 1 critical (input validation → crash/full-table dump), 4 major (off-by-one `total_pages`, unstable sort, N+1, unbounded page size), 6 minor. The critical and the two correctness majors (C1, M1, M2) should be blocking for merge.

@@ -1,0 +1,27 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": true
+  }
+ ],
+ "quality": 5,
+ "false_positives": [
+  {
+   "claim": "On free-threaded Python (PEP 703) even the dict operations are no longer safe.",
+   "why": "Minor inaccuracy in a parenthetical aside: in free-threaded CPython individual dict/list operations (setdefault, append, slice assignment) remain internally thread-safe via per-object locks/critical sections; only compound check-then-act sequences are non-atomic, which is already the case under the GIL. It does not change the finding, the lock fix, or the severity."
+  }
+ ],
+ "judge_wall_s": 104.9
+}

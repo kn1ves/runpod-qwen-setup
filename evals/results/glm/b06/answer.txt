@@ -1,0 +1,28 @@
+I'll start by reading the issue report and exploring the project structure.
+The bug is clear. In `app/batch.py`, `process_all()` declares a `failed` list but never appends to it — the `except` block just `continue`s, so failures are silently swallowed and `failed` stays `[]` forever.
+
+**Root cause:** the exception handler drops the failed item's id instead of recording it.
+
+Let me fix it:
+Now let me verify with the test suite:
+All tests pass. 
+
+## Summary
+
+**Symptom (from issue.md):** `process_all()` reported `failed: []` even for batches containing invalid items, so the ops dashboard showed every batch as clean.
+
+**Root cause:** In `app/batch.py`, the `try/except` around `transform(item)` caught the exception but only ran `continue` — the failed item's id was never appended to `failed`, so that list stayed empty no matter what.
+
+**Fix:** Record the id in the `except` block before continuing:
+
+```python
+try:
+    ok.append(transform(item))
+except Exception:
+    failed.append(item.get("id"))
+    continue
+```
+
+I used `item.get("id")` for consistency with `transform()`'s use of `item.get("value")`, so items missing an id still get reported (as `None`) rather than raising a new error inside the handler.
+
+**Verification:** `python3 -m pytest -q` → 2 passed. Nothing under `tests/` was modified.

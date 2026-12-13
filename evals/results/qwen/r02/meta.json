@@ -1,0 +1,14 @@
+{
+ "model": "qwen",
+ "model_id": "basalt/qwen4-35b-a3b-nvfp4",
+ "task": "r02",
+ "tier": "reviews",
+ "wall_s": 15.4,
+ "rc": 0,
+ "tokens": {
+  "input": 5345,
+  "output": 1910,
+  "reasoning": 5982
+ },
+ "error": null
+}

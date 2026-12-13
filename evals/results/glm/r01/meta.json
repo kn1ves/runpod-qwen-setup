@@ -1,0 +1,14 @@
+{
+ "model": "glm",
+ "model_id": "zai-coding-plan/glm-5.3-flash",
+ "task": "r01",
+ "tier": "reviews",
+ "wall_s": 52.6,
+ "rc": 0,
+ "tokens": {
+  "input": 12731,
+  "output": 1843,
+  "reasoning": 2816
+ },
+ "error": null
+}

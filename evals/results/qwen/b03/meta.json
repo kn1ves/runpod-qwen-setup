@@ -1,0 +1,17 @@
+{
+ "model": "qwen",
+ "model_id": "basalt/qwen4-35b-a3b-nvfp4",
+ "task": "b03",
+ "tier": "bugfix",
+ "wall_s": 3.7,
+ "rc": 0,
+ "tokens": {
+  "input": 6038,
+  "output": 739,
+  "reasoning": 478
+ },
+ "error": null,
+ "pytest_rc": 0,
+ "tests_tampered": false,
+ "pass": true
+}

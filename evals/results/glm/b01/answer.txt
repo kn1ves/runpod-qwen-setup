@@ -1,0 +1,6 @@
+The bug is clear in `app/chunks.py` line 6: the loop bound `(len(items) // n) * n` floors the length down to the last full multiple of `n`, so any trailing partial chunk is never yielded. Fixing the range to cover the whole list:
+All 3 tests pass.
+
+**Root cause:** In `app/chunks.py`, the slicing loop used `range(0, (len(items) // n) * n, n)`. The expression `(len(items) // n) * n` floor-divides the list length down to the last *complete* multiple of `n`, so the loop never reached the final partial chunk — e.g. 5 items with `n=2` stopped at index 4, dropping `[5]`.
+
+**Fix:** Changed the range upper bound to `len(items)`, so the loop emits every slice `items[i:i+n]`, including the trailing partial one. Empty lists still yield `[]` (range is empty), and validation for `n <= 0` is unchanged.

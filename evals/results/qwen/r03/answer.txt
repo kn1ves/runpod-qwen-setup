@@ -1,0 +1,114 @@
+I've verified the suspicious behaviors (line counting, BOM handling, missing-field handling) against a live Python session. Here is the review.
+
+---
+
+# Code review: `import_sales.py`
+
+**Summary.** The script is short and gets a few things right (parameterized SQL, streaming CSV parsing), but it should not merge as-is. The worst issue is the absence of transaction boundaries: any mid-file failure leaves a half-imported table, and a re-run duplicates rows. On top of that there are several robustness, performance, and reporting bugs. 1 critical, 6 major, 5 minor issues.
+
+---
+
+## 1. CRITICAL — No transaction atomicity; failed imports leave partial data
+- **Affects:** `import_sales`, lines 11–16 (`conn.commit()` inside the loop).
+- **Why it's wrong:** Every row is committed individually. If any row fails (bad amount, missing column, disk error), all rows before it are already durably committed. The `sales` table is left half-imported with no record of where it stopped, and re-running the script inserts the earlier rows again (there is no dedupe key). For an ETL job this is silent data corruption.
+- **Fix:** Wrap the whole import in one transaction so failure rolls everything back:
+  ```python
+  with conn:  # commits on success, rolls back on exception
+      for row in reader:
+          conn.execute(sql, ...)
+  ```
+  (Alternatively commit once after the loop with `try/except: conn.rollback()`. If re-runs must be idempotent, add a unique key or a staging table.)
+
+## 2. MAJOR — File handle and connection leak on any error
+- **Affects:** `import_sales`, lines 8–9 (`connect`, `open`) and 18 (`close`).
+- **Why it's wrong:** `conn.close()` is only reached on the happy path. Any exception (`ValueError` from `float`, `KeyError` from a missing column, `csv.Error`) leaves the CSV open and the SQLite connection — and its locks — held until GC/process exit.
+- **Fix:** Use context managers:
+  ```python
+  import contextlib
+  with contextlib.closing(sqlite3.connect(db_path)) as conn, \
+       open(path, newline="", encoding="utf-8-sig") as fh:
+      ...
+  ```
+
+## 3. MAJOR — Unvalidated input crashes with opaque tracebacks
+- **Affects:** `import_sales`, lines 10 and 14.
+- **Why it's wrong:**
+  - If the CSV lacks the expected columns, `row["region"]` / `row["amount_eur"]` / `row["day"]` raise a bare `KeyError` on the first data row (e.g., a misspelled header).
+  - Short rows: `DictReader` fills missing fields with `None`, so `float(None)` raises `TypeError` (verified). Malformed amounts (`""`, `"12,50"`, `"€5"`) raise `ValueError`. Neither case reports *which line* failed.
+- **Fix:** Validate the header up front and handle bad rows explicitly:
+  ```python
+  required = {"region", "amount_eur", "day"}
+  missing = required - set(reader.fieldnames or [])
+  if missing:
+      raise SystemExit(f"CSV missing columns: {missing}")
+  ```
+  Per row, wrap the conversions in `try/except (TypeError, ValueError)` and include a row counter and the offending value in the message; decide and document whether to abort or skip-and-report.
+
+## 4. MAJOR — `conn.commit()` per row: severe performance cost
+- **Affects:** `import_sales`, line 16.
+- **Why it's wrong:** Each INSERT is its own transaction, i.e. an fsync per row. For a CSV with hundreds of thousands of rows this turns a seconds-long import into minutes or hours. It also repeatedly acquires/releases the database write lock.
+- **Fix:** Commit once at the end (see #1). For speed, buffer cleaned rows and use `executemany`:
+  ```python
+  conn.executemany(sql, clean_rows)
+  ```
+
+## 5. MAJOR — Reported row count is wrong
+- **Affects:** `import_sales`, line 17 (`reader.line_num`).
+- **Why it's wrong:** `line_num` counts *physical lines read*, not records: it includes the header line, and quoted fields containing embedded newlines inflate it further. Verified: a CSV with 2 data records (one multi-line quoted field) reports `line_num == 4`. The "imported N rows" message is therefore unreliable.
+- **Fix:** Count records explicitly:
+  ```python
+  count = 0
+  for row in reader:
+      ...
+      count += 1
+  print(f"imported {count} rows")
+  ```
+
+## 6. MAJOR — No encoding specified; a UTF-8 BOM corrupts the first column name
+- **Affects:** `import_sales`, line 9 (`open(path, newline="")`).
+- **Why it's wrong:** Without `encoding=`, Python uses the locale default. A CSV exported from Excel with a UTF-8 BOM makes the first field name `'\ufeffregion'` (verified), so `row["region"]` raises `KeyError`. Non-UTF-8 locales will also mis-decode or crash on UTF-8 files.
+- **Fix:** `open(path, newline="", encoding="utf-8-sig")` — `utf-8-sig` reads plain UTF-8 and strips a leading BOM. (`newline=""` itself is correct.)
+
+## 7. MAJOR — Floating point for monetary amounts
+- **Affects:** `import_sales`, line 14 (`float(row["amount_eur"])`).
+- **Why it's wrong:** EUR amounts are stored as binary floats; decimal values like 19.99 have no exact representation, so sums and comparisons drift across a sales table used for reporting (0.1 + 0.2-style errors).
+- **Fix:** Store integer cents or an exact decimal type, e.g. parse with `decimal.Decimal` and store `int(amount * 100)`, or keep the column as TEXT with exact decimal strings; convert only at presentation time.
+
+## 8. MINOR — CLI crashes with `IndexError` when arguments are missing
+- **Affects:** `__main__` block, lines 21–22.
+- **Why it's wrong:** `sys.argv[1]` / `sys.argv[2]` raise a bare `IndexError` traceback if the user omits an argument.
+- **Fix:**
+  ```python
+  if len(sys.argv) != 3:
+      sys.exit("usage: import_sales.py <csv_path> <db_path>")
+  ```
+  or use `argparse` for proper help output.
+
+## 9. MINOR — No concurrency/locking protection
+- **Affects:** `import_sales`, lines 8 and 16.
+- **Why it's wrong:** `sqlite3.connect` uses a 5-second busy timeout by default; two overlapping imports (or an import plus any other writer) will hit `sqlite3.OperationalError: database is locked`, especially with per-row commits (#4). There is also nothing preventing two concurrent imports from interleaving rows into the same table.
+- **Fix:** Pass a longer timeout (`sqlite3.connect(db_path, timeout=30)`) or set `PRAGMA busy_timeout`; a single transaction (#1) minimizes lock-hold time; consider `PRAGMA journal_mode=WAL` for reader/writer concurrency. If double-invocation is plausible, guard with a lock file or a unique constraint.
+
+## 10. MINOR — No table/schema existence check
+- **Affects:** `import_sales`, lines 8 and 12.
+- **Why it's wrong:** `sqlite3.connect` silently creates an empty database file if the path doesn't exist, so a typo'd `db_path` fails later with an opaque `sqlite3.OperationalError: no such table: sales` instead of an obvious error.
+- **Fix:** Check `sqlite_master` (or catch `OperationalError`) and fail with a clear message, or create the table if it is missing.
+
+## 11. MINOR — `day` is not validated
+- **Affects:** `import_sales`, line 14.
+- **Why it's wrong:** Whatever string is in the CSV is stored verbatim; typos (`2026-13-40`, `12/05/2026`) silently enter the table and break later date-based queries.
+- **Fix:** Validate the date format (e.g., `datetime.strptime(row["day"], "%Y-%m-%d")`) and report the offending line, consistent with #3.
+
+## 12. MINOR — Design: the function prints instead of returning a result
+- **Affects:** `import_sales`, line 17 (and the function's interface in general).
+- **Why it's wrong:** `import_sales` both imports and prints, so callers cannot get the row count, cannot reuse it in tests, and cannot route operational messages to stderr/`logging`.
+- **Fix:** `return count` and let `__main__` decide what to print; use the `logging` module for operational messages.
+
+---
+
+## What's fine (no action needed)
+- The parameterized query (lines 12–15) means CSV contents cannot cause SQL injection.
+- `newline=""` on the CSV file is the correct usage per the `csv` module docs.
+- Streaming via `DictReader` keeps memory usage fine for large files.
+
+**Bottom line:** fix #1–#7 before merge; #1 alone (atomicity) is a blocker. The remainder are quick wins that can land in the same PR.

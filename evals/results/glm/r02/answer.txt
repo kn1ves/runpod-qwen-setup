@@ -1,0 +1,120 @@
+Read `cache.py` (25 lines, a `TTLCache` class). Here is the review.
+
+---
+
+# Code Review: `cache.py`
+
+## Critical
+
+### C1. Cache silently stops working once full — no eviction, no purge of expired entries on write
+**Where:** `set`, lines 22–25
+**Why wrong:** When `len(self._data) >= self.max_size`, `set` silently drops the write. Expired entries are only removed inside `get` (line 18), and only for the exact key being read. So in any write-heavy workload where old keys are written but not re-read, the cache fills up and then **refuses every write forever**, even after all entries have expired. This silently breaks the cache's core function — callers just stop getting cache hits with no error.
+
+**Fix:** Purge expired entries when full, then evict instead of skipping:
+```python
+def set(self, key, value):
+    now = time.monotonic()
+    if key not in self._data and len(self._data) >= self.max_size:
+        # drop expired entries first
+        expired = [k for k, (_, exp) in self._data.items() if now > exp]
+        for k in expired:
+            del self._data[k]
+        if len(self._data) >= self.max_size:
+            self._evict_one()   # LRU or oldest-expiry eviction
+    self._data[key] = (value, now + self.ttl)
+```
+Note the purge above is O(n) per write; if that matters, keep a heap/`OrderedDict` ordered by expiry so eviction is O(log n)/O(1).
+
+## Major
+
+### M1. Existing keys cannot be updated when the cache is full
+**Where:** `set`, line 23
+**Why wrong:** Updating an existing key (or refreshing its TTL) doesn't increase the size, but the `len >= max_size` check rejects it anyway. A hot key can never have its TTL refreshed once the cache is full, so it will expire and miss even while actively used.
+
+**Fix:** Only apply the size check for *new* keys:
+```python
+if key not in self._data and len(self._data) >= self.max_size:
+    ...  # evict or purge, don't skip
+```
+
+### M2. Not thread-safe, despite the docstring claiming it is
+**Where:** class docstring (line 5); `get` lines 12–20; `set` lines 22–25
+**Why wrong:**
+- `set` is a check-then-act: two threads can both pass `len >= max_size` and both insert, exceeding `max_size`.
+- In `get`, another thread can delete the key (via its own expired-`get` or eviction) between `self._data.get(key)` (line 13) and `del self._data[key]` (line 18), raising an uncaught `KeyError` from a supposedly safe API.
+- A `get` racing a `set` can observe a stale `expires_at` and delete a freshly-written entry.
+
+**Fix:** Add a lock and use `pop` with a default:
+```python
+import threading
+
+def __init__(self, ...):
+    ...
+    self._lock = threading.Lock()
+
+def get(self, key):
+    with self._lock:
+        entry = self._data.get(key)
+        if entry is None:
+            return None
+        value, expires_at = entry
+        if time.monotonic() > expires_at:
+            self._data.pop(key, None)
+            return None
+        return value
+```
+Either that, or remove "Thread-safe" from the docstring — but given the docstring, the lock is the honest fix.
+
+### M3. `time.time()` is not monotonic
+**Where:** `get` line 17, `set` line 25
+**Why wrong:** `time.time()` follows the system wall clock. An NTP correction or manual clock change backward extends TTLs arbitrarily; a jump forward instantly expires the entire cache. TTL durations must be measured against a monotonic clock.
+
+**Fix:** Use `time.monotonic()` for both the expiry timestamp and the comparison (store `time.monotonic() + self.ttl`).
+
+## Minor
+
+### m1. `None` is ambiguous: a stored `None` is indistinguishable from a miss
+**Where:** `get`, lines 13–20
+**Why wrong:** `get` returns `None` for "absent/expired" and for a legitimately cached `None` value, so callers can't cache `None` results (a common and useful thing, e.g. caching failed lookups).
+
+**Fix:** Add a default/sentinel: `def get(self, key, default=None)` and return `default` on miss, or return a `(hit, value)` tuple / `MISS` sentinel.
+
+### m2. No validation of constructor arguments
+**Where:** `__init__`, lines 7–9
+**Why wrong:** `ttl_seconds=0` or negative makes every entry instantly expired; `max_size=0` makes the cache permanently reject writes. Both are almost certainly caller bugs and will fail silently.
+
+**Fix:** `if ttl_seconds <= 0: raise ValueError(...)` and same for `max_size`.
+
+### m3. `set()` gives the caller no feedback on failure
+**Where:** `set`, line 24
+**Why wrong:** The write can be silently skipped (see C1) but `set` always returns `None`; callers cannot tell whether their data was cached.
+
+**Fix:** Return `True`/`False` for stored/dropped (mostly moot once C1's eviction is implemented, but still good API hygiene).
+
+### m4. Expired entries pin memory and slots until individually read
+**Where:** `get`, lines 17–19
+**Why wrong:** Expiry is purely lazy. Dead entries occupy up to `max_size` slots and keep their values alive (potentially large objects) indefinitely if never read again.
+
+**Fix:** After fixing C1, add a periodic sweep (e.g., purge on every Nth `set`, or an optional background timer) rather than scanning on every operation.
+
+### m5. Missing standard cache API
+**Where:** class body, lines 4–25
+**Why wrong:** No way to invalidate a single key, clear the cache, check membership, or query size (`delete`/`invalidate`, `clear`, `__contains__`, `__len__`). Callers who need invalidation will reach into `_data` directly, defeating encapsulation.
+
+**Fix:** Add `delete(key)` (`self._data.pop(key, None)` under the lock), `clear()`, `__len__`, `__contains__` (expiry-aware).
+
+### m6. Mutable cached values are shared by reference
+**Where:** `get`, line 20
+**Why wrong:** The caller receives the same object that's stored; mutating it (e.g., appending to a cached list) corrupts the cache for all future readers. Standard caches either document this or copy on read.
+
+**Fix:** At minimum document "values are returned by reference; treat them as read-only," or copy on get/set if callers can't be trusted.
+
+### m7. Style/robustness nits
+**Where:** lines 7–10
+**Why wrong:** No type hints (`def get(self, key) -> ...`); no docstrings on `get`/`set` explaining TTL and full-cache semantics; `self.ttl` and `self.max_size` are public and mutable at runtime, which bypasses validation and, post-fix, internal invariants.
+
+**Fix:** Add hints and docstrings; make config read-only or document it as immutable after construction.
+
+---
+
+**Summary:** The blocking issue is C1 (+M1): the "skip when full" strategy makes the cache permanently stop caching under realistic workloads and is a silent failure. M2/M3 must also be fixed before merge since the class advertises thread safety and TTL correctness. The minors are cheap to address in the same pass.

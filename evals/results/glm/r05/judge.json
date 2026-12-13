@@ -1,0 +1,39 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": true
+  }
+ ],
+ "quality": 4,
+ "false_positives": [
+  {
+   "claim": "#3: 'Two divergent failure modes: ... Process crashes after commit() but before returning'",
+   "why": "Mildly misleading label: after a successful commit the charge, debit and receipt are all recorded, so ledger and gateway agree and there is no divergence. The real risk is at-least-once reprocessing, which the review already covers as #5, so this bullet double-counts and overstates the divergence case."
+  },
+  {
+   "claim": "#4: 'Any successfully processed job whose retry_at is already in the past is re-enqueued ... the next run will debit the account again' (rated Critical)",
+   "why": "Stated as certain but conditional on unverified assumptions about unseen collaborators: that scheduler.enqueue feeds jobs back to this worker, that store.debit is not idempotent, and that processed jobs carry a past retry_at. Plausible, but speculative, and it is ranked Critical above the genuine silent-drop bug (#7, rated Major and explicitly non-blocking)."
+  },
+  {
+   "claim": "#8: 'No validation of job payloads - negative/zero/float amounts pass straight through'",
+   "why": "Hypothetical: nothing shows malformed amounts can reach this function, since validation may live upstream. The proposed 'raise ValueError' would also, if placed inside the existing try block, be swallowed at INFO by the same broad except the review criticises; only the 'validate the whole batch up front' variant avoids that."
+  },
+  {
+   "claim": "#10: 'Jobs are processed regardless of retry_at - future-dated jobs settle early'",
+   "why": "Speculative about the caller's contract; the review itself concedes the caller may pre-filter, and nothing in the code shows not-yet-due jobs are ever passed in. Not wrong, but padding rather than a demonstrated defect."
+  }
+ ],
+ "judge_wall_s": 225.8
+}

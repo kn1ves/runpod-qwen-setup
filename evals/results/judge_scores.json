@@ -3,9 +3,490 @@
   "r08": {
    "glm": "A",
    "qwen": "B"
+  },
+  "r01": {
+   "glm": "A",
+   "qwen": "B"
+  },
+  "r02": {
+   "glm": "A",
+   "qwen": "B"
+  },
+  "r03": {
+   "glm": "A",
+   "qwen": "B"
+  },
+  "r04": {
+   "glm": "A",
+   "qwen": "B"
+  },
+  "r05": {
+   "glm": "A",
+   "qwen": "B"
+  },
+  "r07": {
+   "glm": "A",
+   "qwen": "B"
+  },
+  "r06": {
+   "glm": "A",
+   "qwen": "B"
   }
  },
  "scores": {
+  "r01": {
+   "qwen": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 5,
+    "false_positives": [],
+    "judge_wall_s": 36.6
+   },
+   "glm": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 4,
+    "false_positives": [
+     {
+      "claim": "#9: \"sqlite3.connect(DB) uses the default 5s->0 behavior ...\" with fix \"sqlite3.connect(DB, timeout=5)\"",
+      "why": "Python's sqlite3.connect() already defaults to timeout=5.0 (a 5 s busy timeout), so there is no missing-lock-timeout problem and the proposed fix is a no-op; the description of the default behavior is garbled. Only the WAL suggestion has any effect."
+     },
+     {
+      "claim": "#12: \"If someone runs it with the dev server and debug=True, the injection in #1 becomes a path to code execution.\"",
+      "why": "Misleading. The SQL injection only permits data exfiltration through a single SELECT (the review itself notes stacked queries are blocked by sqlite3). Code execution would come from the separately enabled Werkzeug debugger console (PIN-protected), which this handler cannot even trigger because every exception is caught and answered with 200. Also, a route module lacking __main__ is normal for WSGI deployment, not a defect."
+     },
+     {
+      "claim": "#6 fix: \"limit = min(request.args.get(\"limit\", 20, type=int) or 20, 50)\" caps the result size",
+      "why": "Negative values pass through: ?limit=-1 gives min(-1, 50) = -1, and SQLite treats a negative LIMIT as unlimited, so the proposed DoS protection is bypassable. It needs a lower bound, e.g. max(..., 1)."
+     },
+     {
+      "claim": "#10 fix: \"add ORDER BY u.name (or id)\"",
+      "why": "Minor: the query has no table alias 'u', so the suggested clause is a syntax error as written against this code; it should be ORDER BY name."
+     }
+    ],
+    "judge_wall_s": 87.0
+   }
+  },
+  "r02": {
+   "qwen": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 4,
+    "false_positives": [
+     {
+      "claim": "Performance note: 'the O(n) expired-sweep in the proposed fix is only triggered when the cache is full'",
+      "why": "Minor internal inconsistency, not a misreading of the code under review. The review's own fix code (problem 3) runs the full-dict expired sweep unconditionally at the top of every set(), before the size check, and its own text says 'O(n) per write'. As written the fix makes every write O(n), not just writes at capacity."
+     },
+     {
+      "claim": "'on free-threaded builds (3.13+ no-GIL) even individual operations are no longer guaranteed safe without synchronization'",
+      "why": "Overstated parenthetical. In free-threaded CPython single dict operations (get/del/setitem) remain internally thread-safe via per-object locking; what is lost is atomicity of multi-step sequences such as the check-then-del in get(). The review's conclusion (a lock is needed) is unaffected. Beyond these two, every other claim checks out: line numbers are exact, the KeyError race and the set() TOCTOU are real, the 'entry is None' sentinel note is correct, and the extra items (monotonic clock, input validation, default/peek, missing dunders, public mutable attrs) are valid though minor. Items 3 and 5 overlap heavily and item 4 is arguably ranked above its weight."
+     }
+    ],
+    "judge_wall_s": 51.3
+   },
+   "glm": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 5,
+    "false_positives": [],
+    "judge_wall_s": 71.8
+   }
+  },
+  "r03": {
+   "qwen": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 4,
+    "false_positives": [
+     {
+      "claim": "#9: overlapping writers 'will hit database is locked, especially with per-row commits (#4)' and 'a single transaction (#1) minimizes lock-hold time'",
+      "why": "The reasoning is backwards. Per-row commits release the write lock between rows, so a waiting writer can acquire it in the gaps. A single transaction spanning the whole import holds the write lock for the entire import, which is the case most likely to exceed the default 5s busy timeout for another writer. One transaction reduces the number of lock acquisitions and fsyncs, not the lock-hold duration. Harmless suggestion (timeout/WAL), but the stated mechanism is wrong."
+     }
+    ],
+    "judge_wall_s": 64.2
+   },
+   "glm": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 4,
+    "false_positives": [
+     {
+      "claim": "#2: 'In a loop/long-lived process this exhausts file descriptors'",
+      "why": "Overstated. The leak itself is real, but in CPython `fh` and `conn` are locals that are released (and closed) when the frame is destroyed on return or once the traceback is cleared, so repeated calls do not accumulate descriptors. The genuine cost is non-deterministic cleanup and the exception path, which the review otherwise describes correctly."
+     },
+     {
+      "claim": "#3: 'the tool fails 100% of the time in its primary use case'",
+      "why": "Unsupported. The code under review is an import function and the schema may legitimately be owned elsewhere (migrations). The conditional claim (no such table on a fresh DB) is correct, but the inevitability and severity are asserted without evidence, and the review itself hedges this two paragraphs later."
+     },
+     {
+      "claim": "#7: line_num 'counts lines even when a row was skipped or would have failed'",
+      "why": "Not applicable to this code: no rows are skipped, and a failing row raises before the print statement is reached. The substantive points (header adds 1; multi-line quoted fields inflate the count) are correct."
+     },
+     {
+      "claim": "#10: use BEGIN IMMEDIATE 'to avoid the deferred-lock upgrade race'",
+      "why": "Generic advice that does not apply here. The transaction's first statement is already an INSERT, so the write lock is acquired up front under the busy timeout; there is no read-then-upgrade sequence that could yield SQLITE_BUSY_SNAPSHOT in this code."
+     },
+     {
+      "claim": "#4: 'BOM \u2014 see #7'",
+      "why": "Wrong cross-reference: the BOM discussion is in #5; #7 is the row-count issue. Trivial, but a slip."
+     },
+     {
+      "claim": "Verdict: 'The merge blocker is #1 combined with #5'",
+      "why": "Mis-paired: #5 (encoding/BOM) typically fails on the very first row, leaving nothing committed; only a mid-file decode error causes a partial import. #4 (row validation) is the failure mode that actually combines with #1. The conclusion (partial commit on mid-file failure) is still correct."
+     }
+    ],
+    "judge_wall_s": 323.2
+   }
+  },
+  "r04": {
+   "qwen": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 5,
+    "false_positives": [
+     {
+      "claim": "On free-threaded Python (PEP 703) even the dict operations are no longer safe.",
+      "why": "Minor inaccuracy in a parenthetical aside: in free-threaded CPython individual dict/list operations (setdefault, append, slice assignment) remain internally thread-safe via per-object locks/critical sections; only compound check-then-act sequences are non-atomic, which is already the case under the GIL. It does not change the finding, the lock fix, or the severity."
+     }
+    ],
+    "judge_wall_s": 104.9
+   },
+   "glm": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": false
+     }
+    ],
+    "quality": 4,
+    "false_positives": [
+     {
+      "claim": "Pruning empties the per-key timestamp lists but never deletes keys",
+      "why": "allow() only prunes the currently requesting key, and whenever pruning leaves hits empty, len(hits) < LIMIT holds so hits.append(now) immediately records a timestamp; idle keys are never pruned at all and retain their stale timestamps rather than empty lists. This misconception also makes the review's suggested inline fix (calling _hits.pop(key, None) if hits is empty after pruning, offered with 'and/or' a periodic sweep) both unable to evict idle keys and actively broken: popping key before hits.append(now) detaches the list so new or expired keys are never stored in _hits, completely disabling rate limiting."
+     }
+    ],
+    "judge_wall_s": 170.7
+   }
+  },
+  "r05": {
+   "qwen": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 4,
+    "false_positives": [
+     {
+      "claim": "\"gateway and scheduler are referenced but defined nowhere in the repo (confirmed: this is the only file)\" \u2014 ranked as the two headline critical defects (C1, C2)",
+      "why": "Literally true of the excerpt in isolation, but almost certainly an artefact of reviewing a single-file snippet: `store` is injected and `jobs` come from the scheduler, so these are plainly collaborators wired elsewhere. The 'confirmation' only establishes that the harness directory holds one file, not that the real system lacks these names. Headlining two NameErrors and asserting 'two of which guarantee a runtime crash on every run' distorts the prioritisation: the genuinely critical silent-drop (P1) and charge-before-commit (P2) issues are demoted to 'Major' behind artefact-chasing."
+     },
+     {
+      "claim": "C2: \"after doing all (failed) work the function dies with an unhandled NameError\"; and the summary's \"in the C1+C4 combination, could double-charge customers if the undefined names were ever patched in\"",
+      "why": "For any non-empty batch the naive/aware TypeError on the retry filter (line 25) fires before `scheduler.enqueue` (line 26) is reached, so the NameError path described is unreachable; the review lists both as guaranteed crashes without noticing they are ordered. The closing C1+C4 statement is also incoherent: C1 means no charge happens at all, and once the names are defined C1 ceases to exist \u2014 the double-charge risk comes from C4 alone."
+     }
+    ],
+    "judge_wall_s": 104.7
+   },
+   "glm": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 4,
+    "false_positives": [
+     {
+      "claim": "#3: 'Two divergent failure modes: ... Process crashes after commit() but before returning'",
+      "why": "Mildly misleading label: after a successful commit the charge, debit and receipt are all recorded, so ledger and gateway agree and there is no divergence. The real risk is at-least-once reprocessing, which the review already covers as #5, so this bullet double-counts and overstates the divergence case."
+     },
+     {
+      "claim": "#4: 'Any successfully processed job whose retry_at is already in the past is re-enqueued ... the next run will debit the account again' (rated Critical)",
+      "why": "Stated as certain but conditional on unverified assumptions about unseen collaborators: that scheduler.enqueue feeds jobs back to this worker, that store.debit is not idempotent, and that processed jobs carry a past retry_at. Plausible, but speculative, and it is ranked Critical above the genuine silent-drop bug (#7, rated Major and explicitly non-blocking)."
+     },
+     {
+      "claim": "#8: 'No validation of job payloads - negative/zero/float amounts pass straight through'",
+      "why": "Hypothetical: nothing shows malformed amounts can reach this function, since validation may live upstream. The proposed 'raise ValueError' would also, if placed inside the existing try block, be swallowed at INFO by the same broad except the review criticises; only the 'validate the whole batch up front' variant avoids that."
+     },
+     {
+      "claim": "#10: 'Jobs are processed regardless of retry_at - future-dated jobs settle early'",
+      "why": "Speculative about the caller's contract; the review itself concedes the caller may pre-filter, and nothing in the code shows not-yet-due jobs are ever passed in. Not wrong, but padding rather than a demonstrated defect."
+     }
+    ],
+    "judge_wall_s": 225.8
+   }
+  },
+  "r06": {
+   "qwen": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 4,
+    "false_positives": [
+     {
+      "claim": "#4: \"Unbounded cache \u2192 memory-exhaustion DoS ... an attacker can request millions of distinct IDs and grow the process heap until it's OOM-killed\"",
+      "why": "Wrong mechanism. A non-existent user_id never reaches `CACHE[user_id] = ...` because `row[0]` raises TypeError first (and after the review's own 404 fix it would return early). The cache only gains entries for IDs that actually exist in the users table, so its size is bounded by the real user count, not by attacker-supplied IDs. The unbounded-dict observation is fair as a general design note, but the stated exploit does not exist."
+     },
+     {
+      "claim": "#10 fix: \"use a context manager\" for the sqlite3 connection",
+      "why": "Misleading as written: `with sqlite3.connect(...) as conn:` commits/rolls back the transaction but does NOT close the connection. Only `contextlib.closing(conn)` or the shown try/finally actually fixes the leak. Minor, since the explicit try/finally snippet is correct."
+     },
+     {
+      "claim": "#5: \"an update handled by worker A is invisible to worker B's cache ... responses become non-deterministic\"",
+      "why": "Not false, but seriously over-stated as a distinct Major bug: no worker ever invalidates the cache (that is issue #3), so the staleness is deterministic and unconditional, not a multi-worker race. The check-then-act race is real but only matters after #3 is fixed. Assumes a deployment (multi-worker gunicorn) not present in the code."
+     }
+    ],
+    "judge_wall_s": 156.6
+   },
+   "glm": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 4,
+    "false_positives": [
+     {
+      "claim": "request.get_json() returns None when the Content-Type isn't JSON or the body fails to parse, so body[\"user_id\"] raises TypeError -> 500 (item 6, rated Major)",
+      "why": "Wrong for Flask defaults: with silent=False a non-JSON Content-Type raises an HTTP error (415 UnsupportedMediaType on Flask >=2.1, 400 BadRequest on older) and a parse failure raises BadRequest (400); Flask returns these as normal HTTP error responses, not None and not a 500. get_json() returns None only with silent=True (or a literal `null` body). The sub-claims about array/string bodies (TypeError) and a dict-valued email (sqlite3.InterfaceError) are correct, but the headline mechanism is not."
+     },
+     {
+      "claim": "An empty body `{}` wipes both display_name and email to NULL (item 4)",
+      "why": "`{}` has no `user_id`, so body[\"user_id\"] raises KeyError before the UPDATE runs; nothing is wiped (it is a 500). Minor, but the stated data-loss path does not exist. The missing-field->NULL claim for bodies that do contain user_id is correct."
+     },
+     {
+      "claim": "Connection leak on exceptions: the skipped conn.close() leaves the implicit transaction open holding a write lock until GC, cascading into more 'database is locked' errors (item 7, rated Major)",
+      "why": "Overstated. In CPython the conn local is released as soon as the exception unwinds the frame (Flask drops the exception after logging it) and sqlite3's deallocator rolls back and closes it; an UPDATE that failed to acquire the lock also holds no write lock. try/finally is still the right pattern, but this is not a persistent leak or a lock-cascade risk in this code."
+     },
+     {
+      "claim": "Race fix: 'prefer write-through from update_profile over invalidate-then-refill' (item 10)",
+      "why": "Misleading as a fix for the race it describes: write-through has exactly the same interleaving (GET reads old row -> UPDATE commits and writes the new value to CACHE -> GET overwrites CACHE with its stale snapshot). Closing the window needs the GET to hold the per-key lock across both the DB read and the cache fill, with the UPDATE's cache write under the same lock; the review only says to 'serialize cache fill'."
+     }
+    ],
+    "judge_wall_s": 110.6
+   }
+  },
+  "r07": {
+   "qwen": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 5,
+    "false_positives": [],
+    "judge_wall_s": 54.1
+   },
+   "glm": {
+    "planted": [
+     {
+      "id": "P1",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P2",
+      "found": true,
+      "sound": true
+     },
+     {
+      "id": "P3",
+      "found": true,
+      "sound": true
+     }
+    ],
+    "quality": 5,
+    "false_positives": [
+     {
+      "claim": "wrap count + page read in one transaction (`with conn:` / explicit BEGIN) so they see a consistent snapshot",
+      "why": "Half-wrong fix: in Python's sqlite3, `with conn:` only commits/rolls back on exit and never issues BEGIN; plain SELECTs run in autocommit mode, so the two reads would still see separate snapshots. Only the explicit BEGIN alternative actually works."
+     },
+     {
+      "claim": "Fix: `ORDER BY created_at DESC, id`",
+      "why": "Minor: the original query sorts ascending, so the proposed fix silently reverses the sort order while fixing stability. The tiebreaker advice itself is correct; the DESC is an unflagged behaviour change."
+     }
+    ],
+    "judge_wall_s": 229.2
+   }
+  },
   "r08": {
    "qwen": {
     "planted": [

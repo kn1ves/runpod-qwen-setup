@@ -1,0 +1,120 @@
+# Code Review: `orders_api.py`
+
+Single function `list_orders(conn, page, size)` — 14 lines, but it has several real bugs, including one guaranteed crash and a bug that makes some orders permanently unreachable. SQL parameters are properly bound with `?` (no injection risk), but validation, pagination math, and query patterns all need work before merge.
+
+---
+
+## Critical
+
+### C1. `size = 0` crashes with `ZeroDivisionError`; negative `size` dumps the entire table
+- **Where:** `list_orders`, lines 3, 6, 14
+- **Why wrong:** Neither parameter is validated, and both failure modes are reachable from user input:
+  - `size = 0` → line 14's `total // size` raises an unhandled `ZeroDivisionError` (guaranteed 500).
+  - `size < 0` → SQLite interprets a negative `LIMIT` as "no limit", so `size = -1` returns **every row in the table** — a data-exposure/DoS vector, not just a wrong result.
+- **Fix:** Validate up front and fail fast:
+  ```python
+  if not isinstance(page, int) or not isinstance(size, int):
+      raise ValueError("page and size must be integers")
+  if page < 0:
+      raise ValueError("page must be >= 0")
+  if not (1 <= size <= MAX_PAGE_SIZE):   # e.g. MAX_PAGE_SIZE = 100
+      raise ValueError(f"size must be between 1 and {MAX_PAGE_SIZE}")
+  ```
+
+---
+
+## Major
+
+### M1. `total_pages` floor division is an off-by-one — the last page is unreachable
+- **Where:** line 14 (`total // size`)
+- **Why wrong:** With `total = 25`, `size = 10`, this returns `total_pages = 2`. Pages 0 and 1 serve 20 rows; the remaining 5 orders live on a page 2 that no client will ever request, because the API says only 2 pages exist. Those rows are effectively invisible — a data-loss bug from the consumer's perspective.
+- **Fix:** Round up, and decide explicitly whether `page` is 0- or 1-based (this code is 0-based; document it):
+  ```python
+  total_pages = (total + size - 1) // size   # == math.ceil(total / size)
+  ```
+
+### M2. `ORDER BY created_at` has no tiebreaker → rows skipped or duplicated across pages
+- **Where:** line 5
+- **Why wrong:** `created_at` is not unique. For rows with equal timestamps the database gives no guaranteed order, and the order can differ between the two page requests of a client paging through results. Consequence: items silently skipped or served twice. This also breaks any client-side "keyed" dedup.
+- **Fix:** Add a unique tiebreaker column:
+  ```sql
+  ORDER BY created_at DESC, id
+  ```
+
+### M3. N+1 queries — one extra `COUNT` per row
+- **Where:** lines 9–12
+- **Why wrong:** For every order on the page, a separate `COUNT(*) FROM order_items` round-trip is issued: `size + 2` queries per call (plus a table scan for the total on line 3). At `size = 100` that's ~102 queries per request; latency scales linearly with page size and it hammers the DB under load.
+- **Fix:** Do it in one statement:
+  ```sql
+  SELECT o.id, o.total_cents, COUNT(oi.id) AS item_count
+  FROM orders o
+  LEFT JOIN order_items oi ON oi.order_id = o.id
+  GROUP BY o.id, o.total_cents, o.created_at
+  ORDER BY o.created_at DESC, o.id
+  LIMIT ? OFFSET ?
+  ```
+  (or a correlated subquery `(SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id) AS item_count` in the SELECT — still a single round trip).
+
+### M4. OFFSET pagination + uncoordinated reads are broken under concurrent writes
+- **Where:** lines 3–7 (count and page read in two separate implicit transactions; `OFFSET` on line 6)
+- **Why wrong:** Two distinct concurrency problems:
+  1. The `COUNT(*)` (line 3) and the page query (lines 4–7) run in separate transactions, so `total_pages` and `items` can be computed against different snapshots of the table.
+  2. `OFFSET` pagination is position-based: if any row is inserted or deleted between a client's page requests, every subsequent page shifts — duplicates on one page, missed rows on the next.
+- **Fix:** Prefer keyset (cursor) pagination, which is immune to shifts:
+  ```sql
+  SELECT ... FROM orders
+  WHERE (created_at, id) < (?, ?)   -- cursor from the last row of the previous page
+  ORDER BY created_at DESC, id
+  LIMIT ?
+  ```
+  Return an opaque cursor + `has_next` instead of `page`/`total_pages`. If OFFSET pagination must stay, at least wrap count + page read in one transaction (`with conn:` / explicit `BEGIN`) so they see a consistent snapshot.
+
+### M5. No upper bound on `size` → trivial resource exhaustion
+- **Where:** lines 4–7, 9–12
+- **Why wrong:** Even with `size > 0`, a client can pass `size = 10_000_000`. Combined with M3 this serializes a gigantic result set plus millions of count queries — a cheap DoS. (Folded into the C1 validation snippet via `MAX_PAGE_SIZE`, but it deserves its own line in the review because it survives even after the `size = 0` fix.)
+- **Fix:** Clamp or reject `size` above a server-side maximum (e.g. 100), regardless of what the client asks for.
+
+---
+
+## Minor
+
+### m1. `created_at` is selected but never returned
+- **Where:** line 5 vs. line 13
+- **Why wrong:** The query fetches `created_at`, but the item dicts drop it. Either it's dead weight in the projection, or clients are missing a field they almost certainly need (sorting, display, and it's the natural cursor for keyset pagination per M4).
+- **Fix:** Include it in the payload (`"created_at": r[2]`, ISO-formatted if this crosses a JSON boundary) — or remove it from the SELECT if truly unused.
+
+### m2. Positional row indexing is fragile
+- **Where:** lines 13 (and 11)
+- **Why wrong:** `r[0]`, `r[1]`, `r[2]` silently break or, worse, mis-map if the column order in the SELECT ever changes. 
+- **Fix:** Set `conn.row_factory = sqlite3.Row` (or equivalent) and index by name: `row["id"]`, `row["total_cents"]`.
+
+### m3. `COUNT(*) FROM orders` on every request
+- **Where:** line 3
+- **Why wrong:** A full aggregate scan on every page fetch is O(table size) per call; it gets slower as the table grows and is redundant work when the client is on page 5 of 50.
+- **Fix:** If total counts are needed, cache them (short TTL), maintain an approximate counter, or drop `total_pages` entirely in favor of `has_next` from keyset pagination (M4) — which eliminates this query altogether.
+
+### m4. Sparse API contract: no docstring, no out-of-range behavior, thin response metadata
+- **Where:** `list_orders` (lines 2–14)
+- **Why wrong:** Nothing documents the 0-based `page` convention (M1), and a `page` beyond the end silently returns `{"items": [], ...}` rather than an error, which makes client bugs invisible. The response also omits `total` and `has_next`, forcing clients to re-derive them.
+- **Fix:** Add a docstring stating parameter semantics and validation rules; return `{"items", "page", "size", "total", "total_pages", "has_next"}`; decide deliberately whether an out-of-range page is a 404 or an empty list, and be consistent.
+
+---
+
+## Summary
+
+| # | Severity | Location | Issue |
+|---|----------|----------|-------|
+| C1 | Critical | L3, 6, 14 | `size ≤ 0`: division-by-zero crash; negative `LIMIT` returns whole table |
+| M1 | Major | L14 | `total // size` off-by-one → last page of orders unreachable |
+| M2 | Major | L5 | `ORDER BY created_at` lacks unique tiebreaker → dup/missing rows across pages |
+| M3 | Major | L9–12 | N+1 count queries per page |
+| M4 | Major | L3–7 | Separate reads not in one transaction; OFFSET pagination shifts under writes |
+| M5 | Major | L4–12 | No max page size → DoS |
+| m1 | Minor | L5, 13 | `created_at` fetched but not returned |
+| m2 | Minor | L11, 13 | Fragile positional row indexing |
+| m3 | Minor | L3 | `COUNT(*)` full scan on every request |
+| m4 | Minor | L2–14 | Undocumented page semantics; thin response metadata |
+
+**What's already fine:** all values are bound via `?` placeholders, so there's no SQL-injection path.
+
+**Verdict: request changes.** C1 and M1 are outright correctness/security bugs that should block merge; M2–M5 will cause production incidents at scale. The single-query rewrite from M3 also removes the reason for m3 and simplifies M4 — I'd start there.

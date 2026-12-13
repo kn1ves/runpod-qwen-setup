@@ -1,0 +1,35 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": true
+  }
+ ],
+ "quality": 4,
+ "false_positives": [
+  {
+   "claim": "#4: \"Unbounded cache \u2192 memory-exhaustion DoS ... an attacker can request millions of distinct IDs and grow the process heap until it's OOM-killed\"",
+   "why": "Wrong mechanism. A non-existent user_id never reaches `CACHE[user_id] = ...` because `row[0]` raises TypeError first (and after the review's own 404 fix it would return early). The cache only gains entries for IDs that actually exist in the users table, so its size is bounded by the real user count, not by attacker-supplied IDs. The unbounded-dict observation is fair as a general design note, but the stated exploit does not exist."
+  },
+  {
+   "claim": "#10 fix: \"use a context manager\" for the sqlite3 connection",
+   "why": "Misleading as written: `with sqlite3.connect(...) as conn:` commits/rolls back the transaction but does NOT close the connection. Only `contextlib.closing(conn)` or the shown try/finally actually fixes the leak. Minor, since the explicit try/finally snippet is correct."
+  },
+  {
+   "claim": "#5: \"an update handled by worker A is invisible to worker B's cache ... responses become non-deterministic\"",
+   "why": "Not false, but seriously over-stated as a distinct Major bug: no worker ever invalidates the cache (that is issue #3), so the staleness is deterministic and unconditional, not a multi-worker race. The check-then-act race is real but only matters after #3 is fixed. Assumes a deployment (multi-worker gunicorn) not present in the code."
+  }
+ ],
+ "judge_wall_s": 156.6
+}

@@ -1,0 +1,125 @@
+I'll read the file first, then verify a couple of assumptions about the surrounding repo (whether `gateway`/`scheduler` are defined anywhere).
+Confirmed — `gateway` and `scheduler` appear nowhere in the repo except this file. Here's the review.
+
+# Code review: `payments_worker.py`
+
+Solid overall shape (per-job error isolation, idempotency key passed to the gateway), but there are several critical defects that make this unsafe to merge for a payments path.
+
+---
+
+## Critical
+
+**1. `gateway` and `scheduler` are undefined names — no import, no parameter**
+- **Location:** `process_batch`, lines 17–18 and 26
+- **Why wrong:** `store` and `jobs` are parameters, but `gateway.charge` and `scheduler.enqueue` reference module globals that are never defined or imported anywhere in the repo. As written this raises `NameError` — and worse, the `gateway` one happens *inside* the `try`, so `except Exception` swallows it and **every job is silently "skipped"** (logged at INFO, see #7). The `scheduler` reference at line 26 is outside the `try`, so it crashes the function after all the work is done, with no return value. It's also hidden coupling that makes the function untestable without monkeypatching module globals.
+- **Fix:** Make them explicit dependencies: `def process_batch(store, gateway, scheduler, jobs):`. If they must stay module-level, import them explicitly from their defining modules so the failure is an `ImportError` at startup, not a swallowed `NameError` at 2 AM.
+
+**2. Naive vs. aware datetime comparison raises `TypeError` on every run**
+- **Location:** `process_batch`, line 25
+- **Why wrong:** The module's own docstring says `retry_at` values are **naive** UTC datetimes, but they're compared against `datetime.now(timezone.utc)`, which is aware. In Python 3, `<` between naive and aware datetimes raises `TypeError: can't compare offset-naive and offset-aware datetimes`. Since this line is outside the `try`, the first non-empty batch crashes the whole worker after processing completed — a 100%-reproducible failure of the retry path.
+- **Fix:** Normalize before comparing:
+  ```python
+  now = datetime.now(timezone.utc)
+  def due(j):
+      retry_at = j["retry_at"]
+      if retry_at.tzinfo is None:          # legacy scheduler writes naive UTC
+          retry_at = retry_at.replace(tzinfo=timezone.utc)
+      return retry_at < now
+  retries = [j for j in jobs if due(j)]
+  ```
+  Better: fix the writer to store timezone-aware values and migrate the column, keeping this shim for old rows.
+
+**3. Non-atomic money movement: gateway charge and ledger debit can diverge with no reconciliation**
+- **Location:** `process_batch`, lines 15–20 within the `try`/`except`
+- **Why wrong:** The code behaves as if DB transaction + external HTTP call were one atomic operation. They aren't. Two divergent failure modes:
+  - `gateway.charge` succeeds, then `record_receipt` or `commit` fails → the exception path **rolls back the ledger debit** but the customer *has been charged*. The job is then dropped (not retried), so the ledger permanently disagrees with the gateway.
+  - Process crashes after `commit()` but before returning → receipt/commit state is unknown to the caller, and whether the job gets re-run depends on the (broken) retry logic.
+  The idempotency key protects the *gateway* side against double charges, but nothing reconciles the ledger when the DB side fails after a successful charge.
+- **Fix:** Restructure so the external call is not wrapped in the DB transaction: charge first using the idempotency key (safe to retry), then open a short transaction to debit + record the receipt; if recording fails, reconcile by looking the charge up via the idempotency key and completing the ledger write (or mark the job `needs_reconciliation`) instead of rolling back and forgetting. A transactional-outbox pattern ("persist intent → commit → charge → mark done", plus a sweep for stuck in-between states) is the standard robust answer here.
+
+**4. Retry selection re-enqueues *successful* jobs → double settlement**
+- **Location:** `process_batch`, lines 25–26
+- **Why wrong:** `retries` is computed from the full input `jobs` list, not from the jobs that failed. Any successfully processed job whose `retry_at` is already in the past is re-enqueued, and since nothing checks prior state (see #5), the next run will **debit the account again**. Conversely, a job that just failed is only re-enqueued if its stale `retry_at` is in the past — in which case it's retried immediately with no backoff (hot loop), and if its `retry_at` is in the future it's silently forgotten. Success, failure, and "due for retry" are three different conditions; the code conflates them into one.
+- **Fix:** Track failures explicitly and only enqueue those:
+  ```python
+  failed = []
+  ...
+  except Exception as exc:
+      ...
+      failed.append(job)
+  ```
+  then enqueue `failed` with a fresh `retry_at = now + backoff(attempt_count)` rather than their stale timestamps, and persist an attempt counter so retries eventually dead-letter.
+
+**5. No idempotency guard on the local ledger (at-least-once delivery not handled)**
+- **Location:** `process_batch`, lines 14–20
+- **Why wrong:** The function never checks whether job `job["id"]` was already processed (existing receipt, or a `processed`/`status` column). Batch workers are typically at-least-once: crash after commit before acking, scheduler re-delivery, or bug #4 all lead to reprocessing. Re-running `store.debit` for the same job double-debits the ledger even though the gateway side is idempotency-key-protected — so ledger and gateway silently diverge.
+- **Fix:** At the start of each job, check the store: if a receipt already exists for `job["id"]`, skip (count as processed/duplicate). Alternatively make `store.debit` conditional on the job's persisted state (`UPDATE ... WHERE status = 'pending'`) and treat 0 rows updated as "already done".
+
+---
+
+## Major
+
+**6. DB transaction held open across an external network call**
+- **Location:** `process_batch`, lines 15–20 (`store.begin()` → `gateway.charge` → `store.commit()`)
+- **Why wrong:** The transaction (and whatever row locks `store.debit` took on the account) stays open for the full duration of the gateway HTTP call — potentially seconds, or forever if `gateway.charge` hangs, since no timeout is visible. Under load this serializes all writes per account, causes lock contention/deadlocks, and can exhaust the connection pool. It also amplifies #3: the longer the window, the more likely a commit-time failure diverges ledger from gateway.
+- **Fix:** Keep transactions short: charge outside the transaction (it's idempotent), then open the transaction only for `debit` + `record_receipt` + `commit`. Ensure the gateway client has an explicit connect/read timeout and is called through a retry-with-jitter policy for transient errors.
+
+**7. Failures are swallowed at INFO level with no failure state, no DLQ, and an over-broad `except`**
+- **Location:** `process_batch`, lines 22–24
+- **Why wrong:** For a payments worker, "money didn't move" is an error, not an informational event. The job is neither marked failed in the store nor queued for retry/DLQ, so the only trace is an INFO line — monitoring/alerting keyed on ERROR will never fire (and per #1, this path even hides `NameError`s). `except Exception` also treats programming bugs (`KeyError`, `AttributeError`) identically to transient gateway failures, and the exception message may carry sensitive gateway/PII text into ordinary logs.
+- **Fix:** Use `log.exception(...)` (or `log.error(..., exc_info=True)`) at minimum; persist a `failed`/`retrying` status on the job so the failure is queryable; route permanently failing jobs to a dead-letter queue after N attempts; catch specific, expected exception types (e.g., `GatewayError`, `store.DBError`) and let genuine bugs propagate. Sanitize or whitelist what's logged.
+
+**8. No validation of job payloads — negative/zero/float amounts pass straight through**
+- **Location:** `process_batch`, lines 16–18 (`job["account_id"]`, `job["amount_cents"]`, `job["idempotency_key"]`)
+- **Why wrong:** `amount_cents` is trusted blindly. A negative amount turns `debit` into a credit and `gateway.charge` into an undefined operation (refund on some gateways, error on others); a float like `10.5` violates the "cents" integer contract and can corrupt balances through rounding; missing keys raise `KeyError`, which the broad `except` converts into a silent INFO-level skip, so malformed data is indistinguishable from a transient failure.
+- **Fix:** Validate before touching money:
+  ```python
+  amount = job["amount_cents"]
+  if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+      raise ValueError(f"job {job['id']}: invalid amount {amount!r}")
+  ```
+  plus presence checks for `account_id`/`idempotency_key` (or validate the whole batch against a schema up front, failing loudly before any charging starts).
+
+**9. `store.rollback()` in the except handler can itself raise and abort the whole batch**
+- **Location:** `process_batch`, line 23
+- **Why wrong:** If the exception came from `store.begin()` (e.g., pool exhausted) there may be no transaction to roll back, and if the connection died mid-charge, `rollback()` typically raises too. That secondary exception escapes the loop and cancels all remaining jobs in the batch — turning one bad job into a full batch outage — and masks the original error.
+- **Fix:** Guard it:
+  ```python
+  except Exception as exc:
+      try:
+          store.rollback()
+      except Exception:
+          log.exception("rollback failed for job %s", job["id"])
+      log.error("job %s failed: %s", job["id"], exc, exc_info=True)
+      failed.append(job)
+  ```
+
+**10. Jobs are processed regardless of `retry_at` — future-dated jobs settle early**
+- **Location:** `process_batch`, loop at lines 13–24 vs. line 25
+- **Why wrong:** The loop charges every job it's handed, but `retry_at` exists precisely to say when a job may next run. Nothing filters for due jobs, so if the scheduler ever hands the worker a batch containing not-yet-due jobs, they're settled immediately. If the caller is *guaranteed* to pre-filter, that invariant lives only in the caller and should be stated/enforced here.
+- **Fix:** Either document and assert the contract ("caller passes only due jobs") or filter in the loop: `for job in jobs if due(job):` using the same normalization as #2.
+
+---
+
+## Minor
+
+**11. Result dict doesn't report failures**
+- **Location:** `process_batch`, line 27
+- **Why wrong:** Callers must infer `failed = total - processed`, and `total` reads as "jobs attempted" when it's actually "jobs received" (with #4, "retried" jobs muddy this further). For a money-mover, per-run failure visibility should be first-class.
+- **Fix:** Return `{"processed": processed, "failed": len(failed), "retried": len(retries), "total": len(jobs)}`.
+
+**12. `jobs` must be a real list — generators break silently**
+- **Location:** `process_batch`, lines 13, 25, 27
+- **Why wrong:** The code iterates `jobs` twice and calls `len(jobs)`. Given a generator, line 25's comprehension sees an exhausted iterator (empty retries, silently) and line 27 raises `TypeError`. Nothing documents the required type.
+- **Fix:** `jobs = list(jobs)` at the top, or add a type hint `jobs: Sequence[Job]` and let it fail loudly at the call site.
+
+**13. No type hints or contract documentation on the `store`/`gateway`/`scheduler` interfaces**
+- **Location:** `process_batch` signature, line 11
+- **Why wrong:** The function's correctness depends on subtle semantics of three implicit interfaces (does `debit` validate balances? is `charge` retry-safe? is `begin` reentrant?), none of which are declared. This is how bugs like #3 and #9 survive review.
+- **Fix:** Add type hints (`store: Store`, `gateway: Gateway`, …) — even lightweight `Protocol` classes — and docstrings stating transaction, idempotency, and retry semantics.
+
+---
+
+## Summary
+
+The most urgent items before merge are **#1–#5**: the undefined globals and the naive/aware datetime bug mean the code cannot run correctly as written; and the dual-write structure (#3) plus missing idempotency guard (#5) and wrong retry selection (#4) mean that even once it runs, it can charge customers while losing ledger records or debit accounts twice. I'd block the merge on the criticals, restructure the transaction/gateway interaction (#3/#6) together since they're one design change, and fold the majors (#7–#10) into the same PR. No files were modified.

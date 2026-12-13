@@ -1,0 +1,31 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": true
+  }
+ ],
+ "quality": 4,
+ "false_positives": [
+  {
+   "claim": "Performance note: 'the O(n) expired-sweep in the proposed fix is only triggered when the cache is full'",
+   "why": "Minor internal inconsistency, not a misreading of the code under review. The review's own fix code (problem 3) runs the full-dict expired sweep unconditionally at the top of every set(), before the size check, and its own text says 'O(n) per write'. As written the fix makes every write O(n), not just writes at capacity."
+  },
+  {
+   "claim": "'on free-threaded builds (3.13+ no-GIL) even individual operations are no longer guaranteed safe without synchronization'",
+   "why": "Overstated parenthetical. In free-threaded CPython single dict operations (get/del/setitem) remain internally thread-safe via per-object locking; what is lost is atomicity of multi-step sequences such as the check-then-del in get(). The review's conclusion (a lock is needed) is unaffected. Beyond these two, every other claim checks out: line numbers are exact, the KeyError race and the set() TOCTOU are real, the 'entry is None' sentinel note is correct, and the extra items (monotonic clock, input validation, default/peek, missing dunders, public mutable attrs) are valid though minor. Items 3 and 5 overlap heavily and item 4 is arguably ranked above its weight."
+  }
+ ],
+ "judge_wall_s": 51.3
+}

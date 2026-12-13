@@ -282,8 +282,11 @@ labels as you go. If time runs short, the earlier phases matter more.
 
 > **Progress 2026-12-13:** phases 1–5 and 7's file+shell test done [measured] (§2–§5); **phase 9
 > done**: the native sweep to the full 1,048,576 window passed with no expert eviction, and the emu16
-> sweep found the 5070 Ti knee — `CONTEXT` is now **524288** (§5, §6, §8b-16). Open: phase 6
-> (idempotency), 7's "one small real task", phase 8 (benches — stop the server first), phases 10–12.
+> sweep found the 5070 Ti knee — `CONTEXT` is now **524288** (§5, §6, §8b-16). **Evals run**
+> (`evals/`, this branch): Qwen4-35B vs GLM-5.3-Flash through OpenCode — Tier 1 bug-fix 6/6 both
+> (pytest-graded), Tier 2.1 planted-bug reviews 24/24 detection both, blind-judge quality 4.4 vs 4.2,
+> qwen ~4–10× faster per task (`evals/results/summary.md`). Open: phase 6 (idempotency), 7's "one
+> small real task", phase 8 (benches — stop the server first), phases 10–12.
 
 **0. Before the session** (the user, at pod creation) — [action] a template on Ubuntu 24.04 with
 CUDA 13.2; disk >= 80 GB; no public ports, SSH only; this branch on the pod.

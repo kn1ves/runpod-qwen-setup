@@ -1,0 +1,142 @@
+# Code Review: `profile_api.py`
+
+Overall: the two endpoints work on the happy path, and the SQL uses parameterized queries (no injection). But the file has a critical security hole, several correctness bugs that are trivially triggerable, and a cache design that will serve wrong data. Details below, ordered by severity.
+
+---
+
+## Critical
+
+### 1. No authentication or authorization anywhere (lines 9–33)
+`get_profile` and `update_profile` accept any caller for any `user_id`. This is a textbook IDOR:
+- Anyone can read any user's `email` (PII enumeration — just loop `user_id` from 1 upward).
+- Anyone can overwrite any user's `display_name`/`email`.
+
+**Fix:** Require authentication and enforce that the caller may only touch their own profile (or an admin role for others):
+
+```python
+from flask import g
+# e.g. via a token/session middleware
+@app.route("/api/profile/<int:user_id>")
+@require_auth
+def get_profile(user_id):
+    if g.current_user.id != user_id and not g.current_user.is_admin:
+        return jsonify({"error": "forbidden"}), 403
+```
+
+---
+
+## Major
+
+### 2. 500 crash on non-existent user, and the crash path is unbounded (lines 14–18)
+`fetchone()` returns `None` when no row matches, so `row[0]` raises `TypeError` → unhandled 500. Any client can trigger this at will by requesting `/api/profile/999999`.
+
+**Fix:**
+```python
+row = conn.execute(...).fetchone()
+if row is None:
+    return jsonify({"error": "not found"}), 404
+```
+
+### 3. Cache is never invalidated on update (lines 11–12 vs 22–33)
+`update_profile` writes to SQLite but never touches `CACHE`, so every `GET` after an update returns the **old** name/email forever. Reads and writes are inconsistent by construction.
+
+**Fix:** Evict or refresh the entry in `update_profile` (`CACHE.pop(user_id, None)`), or better, replace the cache scheme as in #4/#5.
+
+### 4. Unbounded cache → memory-exhaustion DoS (line 6)
+`CACHE` is a plain dict with no eviction. Since `user_id` comes straight from the URL (and there's no auth, #1), an attacker can request millions of distinct IDs and grow the process heap until it's OOM-killed.
+
+**Fix:** Use a bounded cache with TTL, e.g. `cachetools.TTLCache(maxsize=10_000, ttl=60)` or `functools.lru_cache`, instead of a bare dict.
+
+### 5. In-process cache is wrong for multi-worker deployments + check-then-act races (line 6)
+- With gunicorn/uwsgi running N workers, each worker has its own `CACHE`; an update handled by worker A is invisible to worker B's cache, so responses become non-deterministic across requests.
+- Even single-process threaded serving: `if user_id in CACHE` … `CACHE[user_id] = ...` is check-then-act; a concurrent update can be overwritten by a stale value read from the DB (T1 misses cache → reads old row; T2 updates DB and cache; T1 stores stale row).
+
+**Fix:** For anything beyond a toy app, use a shared cache (Redis/Memcached) with explicit invalidation on write, or drop the cache and rely on SQLite's own performance. At minimum, document the single-worker assumption.
+
+### 6. Partial updates silently NULL out columns (lines 27–30)
+`body.get("display_name")` / `body.get("email")` return `None` when the field is omitted, so `{"user_id": 1, "email": "x@y.z"}` **wipes** `display_name`. A client doing a partial patch unknowingly destroys data.
+
+**Fix:** Either require both fields (validate presence, return 400 otherwise) or build the `SET` clause dynamically from the keys actually present:
+```python
+fields = {k: body[k] for k in ("display_name", "email") if k in body}
+if not fields:
+    return jsonify({"error": "no fields to update"}), 400
+```
+
+### 7. Missing/invalid request body handling (lines 24–25)
+- Wrong `Content-Type` or malformed JSON: `request.get_json()` raises (415/400 HTML error page from Flask, not a JSON API response).
+- Missing `user_id` key: `body["user_id"]` raises `KeyError` → 500.
+
+**Fix:**
+```python
+body = request.get_json(silent=True)
+if not isinstance(body, dict) or "user_id" not in body:
+    return jsonify({"error": "invalid JSON body"}), 400
+```
+
+### 8. No input validation on `user_id`, `email`, `display_name` (lines 25, 29)
+- `user_id` from the body is untyped: a dict/list causes an unhandled `sqlite3` error (500); a string is silently coerced by SQLite affinity rather than rejected.
+- `email` isn't format-checked, and there's no uniqueness handling (duplicate emails may violate a later schema constraint → 500).
+- `display_name` has no length limit; a 10 MB string is accepted (Flask's `MAX_CONTENT_LENGTH` is unset by default).
+
+**Fix:** Validate types (`isinstance(user_id, int)`), enforce an email regex and max lengths, set `app.config["MAX_CONTENT_LENGTH"]`, and handle integrity errors from SQLite as 409/400.
+
+### 9. Update reports success for non-existent users (lines 27–33)
+`UPDATE ... WHERE id = ?` affecting 0 rows still returns `{"ok": True}` with 200. The client believes the profile was changed when nothing happened.
+
+**Fix:** Check the affected count:
+```python
+cur = conn.execute(...)
+if cur.rowcount == 0:
+    return jsonify({"error": "not found"}), 404
+```
+
+### 10. No error handling; connection leaks on exception (lines 13–17, 26–32)
+If `execute` raises (DB locked, missing file, disk full), `conn.close()` is skipped — the connection leaks, and SQLite may hold locks. Also, a locked DB raises `OperationalError` → raw 500.
+
+**Fix:** Wrap in `try/finally`, or use a context manager and a short `timeout`:
+```python
+conn = sqlite3.connect(DB_PATH, timeout=5)
+try:
+    ...
+    conn.commit()
+finally:
+    conn.close()
+```
+
+### 11. New connection per request + hardcoded relative DB path (lines 13, 26)
+- Opening a fresh SQLite connection on every request is wasteful (page-cache warmup, file opens). Under concurrent writers, SQLite's single-writer lock will serialize/block requests and cause `database is locked` errors.
+- `"app.db"` is relative to the **current working directory**, so the app silently reads/writes a different DB depending on how it's launched.
+
+**Fix:** Make the path absolute/config-driven (e.g. `os.environ["DATABASE_URL"]` or Flask config), and consider a per-request connection via Flask `g`/teardown or a pool (e.g. `sqlite3` with WAL mode: `PRAGMA journal_mode=WAL` to improve read concurrency).
+
+---
+
+## Minor
+
+### 12. `POST /api/profile` is the wrong verb for an update (line 22)
+RESTfully, an update of an existing resource should be `PUT`/`PATCH /api/profile/<user_id>`. `POST` on a collection-style URL with the ID buried in the body is inconsistent with the `GET` route and confuses clients/proxies.
+
+### 13. Always returns 200; no error responses at all (lines 19, 33)
+Beyond #2/#9, there are no 400/403/404/500 JSON responses, and errors leak as HTML/stack traces. Define a consistent JSON error envelope.
+
+### 14. Cached dict is stored by reference (line 18)
+`CACHE[user_id] = {...}` then `jsonify(CACHE[user_id])` — if any future code mutates the cached dict, the cache is corrupted. Store a copy (`dict(...)`) or treat entries as immutable.
+
+### 15. No logging/audit trail (whole file)
+Profile changes (especially after adding auth, #1) should be logged with actor, target, and timestamp for abuse investigation.
+
+### 16. Style: positional row access (line 18)
+`row[0]`/`row[1]` breaks silently if the `SELECT` list changes. Prefer `conn.row_factory = sqlite3.Row` and `row["display_name"]`.
+
+---
+
+## Summary
+
+| Severity | Count | Headline |
+|---|---|---|
+| Critical | 1 | No auth — any user's PII readable/writable by anyone |
+| Major | 10 | 500s on missing users/bad bodies, stale & unbounded cache, NULL-clobbering partial updates, false "ok" responses, connection leaks |
+| Minor | 5 | Wrong HTTP verb, no error envelope, no logging, style |
+
+The one-line positives: queries are parameterized (no SQL injection) and the URL route uses `<int:user_id>` coercion. But I'd block the merge until at least #1, #2, #3, #6, and #9 are fixed — the rest can follow quickly after.

@@ -198,6 +198,7 @@ def judge_reviews():
     scores = {}
     for task in REVIEWS:
         scores.setdefault(task["id"], {})
+        labels = key.get(task["id"])
         pair = {}
         for model_key in MODELS:
             d = sandbox_for(model_key, task["id"])
@@ -211,12 +212,9 @@ def judge_reviews():
             a = a_path.read_text()
             if a.strip():
                 pair[model_key] = a
-        if len(pair) < 2:
-            print(f"[judge] {task['id']}: missing an answer, skipping")
-            continue
         labels = key.get(task["id"])
         if not labels:
-            models = sorted(pair)
+            models = sorted(MODELS)
             random.shuffle(models)
             labels = {models[0]: "A", models[1]: "B"}
             key[task["id"]] = labels

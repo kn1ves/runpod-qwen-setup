@@ -1,0 +1,31 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": true
+  }
+ ],
+ "quality": 4,
+ "false_positives": [
+  {
+   "claim": "\"gateway and scheduler are referenced but defined nowhere in the repo (confirmed: this is the only file)\" \u2014 ranked as the two headline critical defects (C1, C2)",
+   "why": "Literally true of the excerpt in isolation, but almost certainly an artefact of reviewing a single-file snippet: `store` is injected and `jobs` come from the scheduler, so these are plainly collaborators wired elsewhere. The 'confirmation' only establishes that the harness directory holds one file, not that the real system lacks these names. Headlining two NameErrors and asserting 'two of which guarantee a runtime crash on every run' distorts the prioritisation: the genuinely critical silent-drop (P1) and charge-before-commit (P2) issues are demoted to 'Major' behind artefact-chasing."
+  },
+  {
+   "claim": "C2: \"after doing all (failed) work the function dies with an unhandled NameError\"; and the summary's \"in the C1+C4 combination, could double-charge customers if the undefined names were ever patched in\"",
+   "why": "For any non-empty batch the naive/aware TypeError on the retry filter (line 25) fires before `scheduler.enqueue` (line 26) is reached, so the NameError path described is unreachable; the review lists both as guaranteed crashes without noticing they are ordered. The closing C1+C4 statement is also incoherent: C1 means no charge happens at all, and once the names are defined C1 ceases to exist \u2014 the double-charge risk comes from C4 alone."
+  }
+ ],
+ "judge_wall_s": 104.7
+}

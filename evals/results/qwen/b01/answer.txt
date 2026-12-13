@@ -1,0 +1,16 @@
+The bug is clear: `range(0, (len(items) // n) * n, n)` truncates to a multiple of `n`, causing the last partial chunk to drop out. Let me first confirm the test failure, then fix it.
+Confirmed. Applying the fix:
+Fixed. Root cause and resolution:
+
+**Root cause** (`app/chunks.py`): the loop bound was `range(0, (len(items) // n) * n, n)`. The integer-division trick `(len(items) // n) * n` rounds the list length *down* to the nearest multiple of `n`, so the loop stop position never reaches the final partial chunk. E.g. for `chunk([1,2,3,4,5], 2)`: `5 // 2 * 2 = 4`, so `range(0, 4, 2)` only yields indices 0 and 2 — the trailing `[5]` was silently dropped.
+
+**Fix**: iterate the full length instead:
+
+```python
+for i in range(0, len(items), n):
+    out.append(items[i:i + n])
+```
+
+Slicing past the end (`items[i:i+n]`) naturally produces the short final chunk, so exact-multiple and partial-tail cases both work.
+
+**Verification**: `python3 -m pytest -q` — all 3 tests pass (`test_chunks_even`, `test_chunks_tail`, `test_empty`). Nothing under `tests/` was modified.

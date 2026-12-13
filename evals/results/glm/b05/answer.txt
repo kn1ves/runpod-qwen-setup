@@ -1,0 +1,14 @@
+The bug is clear from `app/store.py`: `get()` caches the user record, but `rename()` only writes to the DB and never invalidates the cache — so subsequent `get()` calls return the stale entry forever. The fix is to evict the cache entry on rename:
+All tests pass. Summary:
+
+**Root cause:** In `app/store.py`, `UserStore.get()` memoizes user records in `self._cache`, but `rename()` only called `db.update_user()`. The cache entry was never invalidated, so reads kept serving the stale pre-rename record indefinitely.
+
+**Fix:** Evict the user's cache entry after the DB update in `rename()`, so the next `get()` refetches fresh data:
+
+```python
+def rename(self, user_id, name):
+    self._db.update_user(user_id, {"name": name})
+    self._cache.pop(user_id, None)
+```
+
+**Verification:** `python3 -m pytest -q` → 2 passed.

@@ -1,0 +1,13 @@
+The bug is in `process_all()` — the exception handler is executing `continue` instead of recording the id of the failed item into the `failed` list, so `failed` always remains empty.
+Fixed. The whole suite now passes (2 passed).
+
+**Root cause:** In `app/batch.py`, `process_all()` caught exceptions from `transform()` but only did `continue` — it never appended the failing item's id to the `failed` list. That's why invalid items were silently dropped and the dashboard showed every batch as clean (`failed: []`).
+
+**Fix:** The `except` handler now records the failing item's id:
+
+```python
+except Exception:
+    failed.append(item.get("id"))
+```
+
+Verified with `python3 -m pytest -q` — both `test_all_good` and `test_bad_item_is_reported` pass; no files under `tests/` were touched.

@@ -1,0 +1,113 @@
+I'll review the file. Let me first confirm there's nothing else in the directory that defines the names this file references.
+# Code Review: `payments_worker.py`
+
+**Verdict: do not merge.** The file has four critical defects — two of which guarantee a runtime crash on every run — plus several correctness, security, and design problems. `gateway` and `scheduler` are referenced but defined nowhere in the repo (confirmed: this is the only file), so these are not injected elsewhere.
+
+---
+
+## Critical
+
+### C1. `gateway` is undefined — every job silently "fails" (lines 17–18)
+- **Why it's wrong:** `gateway.charge(...)` references a name that is never imported, defined, or passed in. Every iteration raises `NameError`, which the broad `except Exception` swallows and logs at INFO. The worker will appear to run "successfully" while charging nobody and debiting nobody — a silent total failure of a payments batch.
+- **Fix:** Import the gateway module or, better, inject it: `def process_batch(store, gateway, scheduler, jobs):`. Make "dependency missing" impossible at runtime via the signature.
+
+### C2. `scheduler` is undefined (line 26)
+- **Why it's wrong:** Same problem as C1, but *outside* the `try`, so after doing all (failed) work the function dies with an unhandled `NameError`. No retries are ever enqueued, and the return value is never produced.
+- **Fix:** Same as C1 — pass `scheduler` as a parameter (or import it explicitly).
+
+### C3. Naive/aware datetime comparison raises `TypeError` (line 25 vs. docstring line 3)
+- **Why it's wrong:** The docstring states `retry_at` values are **naive** UTC datetimes, but the code compares them to `datetime.now(timezone.utc)`, which is **aware**. Python raises `TypeError: can't compare offset-naive and offset-aware datetimes`. This crashes the function after the loop, so the run report is lost and retries are never scheduled.
+- **Fix:** Normalize explicitly at the boundary:
+  ```python
+  now = datetime.now(timezone.utc)
+  retries = [j for j in jobs
+             if j["retry_at"].replace(tzinfo=timezone.utc) < now]
+  ```
+  (`.replace(tzinfo=...)` is correct here precisely *because* the values are known to be UTC; do not use `fromisoformat` guessing.)
+
+### C4. Retry enqueue re-queues **successfully processed** jobs → double debit/charge (lines 25–26)
+- **Why it's wrong:** `retries` is built from *all* jobs whose `retry_at` has passed, regardless of outcome. Every job processed successfully in this very run is immediately re-enqueued, so it will be debited and charged a second time. The gateway `idempotency_key` may make the external charge idempotent, but `store.debit` is not protected by anything in this code.
+- **Fix:** Track outcomes in the loop and only enqueue failures:
+  ```python
+  failed = []
+  ...
+  except Exception as exc:
+      ...
+      failed.append(job)
+  ...
+  retries = [j for j in failed if <retry_at is due>]
+  ```
+  Decide explicitly what should happen to failed jobs whose `retry_at` is still in the future (currently they are silently dropped forever).
+
+---
+
+## Major
+
+### M1. External charge happens inside the open DB transaction; state can diverge (lines 15–20)
+- **Why it's wrong:** `gateway.charge` (network I/O) runs between `begin()` and `commit()`. Two problems:
+  1. **Consistency:** if `commit()` fails *after* the charge succeeded, the rollback undoes the local debit but the customer has already been charged — money leaves the account with no record and no retry path (the job is just "skipped").
+  2. **Concurrency/performance:** the transaction (and its row locks) is held open across a network call, blocking other workers and risking lock timeouts on slow gateway responses.
+- **Fix:** Use a transactional-outbox / intent-first pattern: in one transaction, debit and persist a `charge_pending` record with the idempotency key, then `commit()`. Perform `gateway.charge` **after** commit (idempotency key makes the retry safe), then record the receipt in a second short transaction. A reconciliation job settles any pending records.
+
+### M2. `except Exception` + `log.info` hides everything, including bugs (lines 22–24)
+- **Why it's wrong:** The handler catches *all* exceptions — `NameError`, `KeyError`, `TypeError`, payment-gateway declines, DB outages — treats them identically, logs at INFO with no stack trace (`exc` message only), and counts nothing. Operational failures and coding errors become invisible; monitoring/alerting on ERROR will show nothing wrong during a total outage.
+- **Fix:** Catch specific, expected exceptions (e.g. gateway decline, DB error); let unexpected ones propagate or re-raise after logging. Use `log.exception("job %s failed", job["id"])` (or `log.error(..., exc_info=True)`), and count failures so the return value reflects them.
+
+### M3. The `except` handler itself can raise, aborting the whole batch (lines 23–24)
+- **Why it's wrong:** Two escape routes: (a) if `store.begin()` failed, calling `store.rollback()` with no active transaction may raise, masking the original error; (b) if a job dict lacks `"id"`, `job["id"]` in the handler raises `KeyError` that is *not* caught — one malformed job kills the entire nightly run mid-batch.
+- **Fix:** Wrap rollback defensively (`try: store.rollback() except Exception: log.exception(...)`) or use a context manager that guarantees cleanup; validate job shape (required keys) before entering the loop, or use `job.get("id")` in logging.
+
+### M4. No input validation on money movement (lines 16–17)
+- **Why it's wrong:** `amount_cents` is passed straight to `debit`/`charge` with no check that it is a positive integer. A negative amount turns a "debit" into a credit; a non-integer or oversized value may be silently mishandled downstream. For a payments boundary this is a security/robustness gap even if `store.debit` happens to validate today.
+- **Fix:** Validate at the edge: `amount = job["amount_cents"]; if not isinstance(amount, int) or amount <= 0: skip-and-log` (and re-enqueue as a data error). Reject unknown account IDs before touching the gateway.
+
+### M5. No protection against concurrent/duplicate execution (whole function)
+- **Why it's wrong:** A "nightly batch" worker with no lock, leader election, or job-claim mechanism will double-process if two instances overlap (slow run + next night's start, or a redeploy) or if the batch is re-run after a crash. The gateway idempotency key covers the charge but nothing covers the local debit (see C4/M1).
+- **Fix:** Claim jobs atomically (e.g. `UPDATE ... SET status='processing', owner=?, lease_expiry=? WHERE id=? AND status='pending'` and only process claimed rows), or guard the run with a distributed lock. Also handle restarts: jobs left in `processing` past their lease should be reclaimable.
+
+---
+
+## Minor
+
+### N1. `datetime.now(timezone.utc)` called once per list element (line 25)
+- **Why it's wrong:** Each comparison re-fetches the current time; also means the "due" cutoff drifts across the list. Cheap to fix, and makes the intent (single cutoff) explicit.
+- **Fix:** Hoist: `now = datetime.now(timezone.utc)` before the comprehension.
+
+### N2. Return payload can't distinguish failures (lines 12, 27)
+- **Why it's wrong:** `{"processed", "total"}` lets the caller infer `total - processed` "failures", but that conflates genuinely failed jobs with jobs that were simply not due / malformed. Callers can't alert on or retry appropriately.
+- **Fix:** Return e.g. `{"processed": ..., "failed": len(failed), "total": len(jobs)}` and optionally the failed job IDs.
+
+### N3. Transaction left open on non-`Exception` exits (lines 15–20)
+- **Why it's wrong:** `except Exception` does not catch `KeyboardInterrupt`/`SystemExit`; on such an exit the transaction stays open until connection teardown.
+- **Fix:** Restructure with `try/finally` or a `with store.transaction():` context manager so `begin/commit/rollback` are always balanced.
+
+### N4. Sensitive data in logs (lines 24, and gateway exceptions generally)
+- **Why it's wrong:** Logging raw exception text from a payments stack can leak account IDs, amounts, or gateway error payloads containing card data — a PCI-relevant concern depending on what the gateway includes in errors.
+- **Fix:** Log job IDs and error classes/codes, not raw messages/payloads; scrub or restrict log destinations.
+
+### N5. Inconsistent dependency injection / design (lines 11, 17, 26)
+- **Why it's wrong:** `store` is a parameter while `gateway` and `scheduler` are (implicitly) globals — inconsistent, untestable, and the direct cause of C1/C2. The function also has no docstring or type hints despite non-obvious contracts (naive-UTC `retry_at`, dict-shaped `jobs`).
+- **Fix:** Take all collaborators as parameters, document the expected `job` schema and the `retry_at` timezone convention in the docstring, and add type hints.
+
+### N6. Strictly sequential processing (lines 13–24)
+- **Why it's wrong:** Each job is one transaction plus one network round-trip, serialized. Fine for small batches, but a large nightly backlog will run for a long time and hold the run window open.
+- **Fix:** If batches grow, consider chunked concurrency (bounded worker pool) or batching the local DB writes; keep per-job transactions for isolation.
+
+---
+
+## Summary
+
+| # | Severity | Area | One-line fix |
+|---|----------|------|--------------|
+| C1 | Critical | Correctness | Inject/import `gateway` |
+| C2 | Critical | Correctness | Inject/import `scheduler` |
+| C3 | Critical | Correctness | Attach UTC tzinfo to naive `retry_at` before comparing |
+| C4 | Critical | Correctness/money | Enqueue only failed jobs |
+| M1 | Major | Consistency/perf | Commit intent first, charge after commit, reconcile |
+| M2 | Major | Observability | Narrow exception handling, `log.exception`, count failures |
+| M3 | Major | Robustness | Guard `rollback`, safe job-field access |
+| M4 | Major | Security | Validate `amount_cents > 0` and account existence |
+| M5 | Major | Concurrency | Claim jobs atomically / lock the run |
+| N1–N6 | Minor | Perf/API/style | Hoist `now`; richer return payload; `finally`/context manager; scrub logs; consistent DI + docs; optional batching |
+
+The four critical issues alone mean this code cannot work as written and, in the C1+C4 combination, could double-charge customers if the undefined names were ever patched in without fixing the retry filter. Request changes.

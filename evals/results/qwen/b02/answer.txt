@@ -1,0 +1,17 @@
+The classic mutable default argument bug. `seen=[]` is created once at function definition time, and `seen.extend(tags)` permanently records every tag ever collected — so subsequent calls filter them out. The `seen` list is also redundant: `tags` itself already deduplicates. Let me confirm the failure first:
+Fixed. All tests pass (2 passed).
+
+**Root cause:** `collect_tags()` in `app/tagger.py` used a mutable default argument `seen=[]`. That list is created once when the function is defined and shared across all calls, so `seen.extend(tags)` permanently remembered every tag ever collected — making previously collected tags uncollectable in later calls, exactly as reported in issue.md.
+
+**Fix:** Removed the `seen` parameter and its state entirely. It was redundant anyway, since the local `tags` list already deduplicates by checking `t not in tags` while preserving first-seen order. Now each call is independent and stateless:
+
+```python
+def collect_tags(items):
+    """Return the distinct tags of all items, in first-seen order."""
+    tags = []
+    for it in items:
+        for t in it.get("tags", []):
+            if t not in tags:
+                tags.append(t)
+    return tags
+```

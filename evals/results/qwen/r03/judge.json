@@ -1,0 +1,27 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": true
+  }
+ ],
+ "quality": 4,
+ "false_positives": [
+  {
+   "claim": "#9: overlapping writers 'will hit database is locked, especially with per-row commits (#4)' and 'a single transaction (#1) minimizes lock-hold time'",
+   "why": "The reasoning is backwards. Per-row commits release the write lock between rows, so a waiting writer can acquire it in the gaps. A single transaction spanning the whole import holds the write lock for the entire import, which is the case most likely to exceed the default 5s busy timeout for another writer. One transaction reduces the number of lock acquisitions and fsyncs, not the lock-hold duration. Harmless suggestion (timeout/WAL), but the stated mechanism is wrong."
+  }
+ ],
+ "judge_wall_s": 64.2
+}

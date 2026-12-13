@@ -1,0 +1,15 @@
+The bug is clear from `issue.md`: a classic Python **mutable default argument**. In `app/tagger.py`, `seen=[]` is created once at function definition time, so it persists across calls — tags collected in one call are remembered in the next, preventing re-collection. Let me check if any caller relies on passing `seen` explicitly:
+No external caller passes `seen` — it's purely the mutable-default trap. Applying the standard fix with a `None` sentinel so each call gets a fresh list:
+All tests pass — `2 passed`.
+
+**Root cause:** `collect_tags` in `app/tagger.py` used a mutable default argument (`seen=[]`). Python evaluates default arguments once at function definition, so the same list object was shared across every call. `seen.extend(tags)` then accumulated tags permanently, so any tag collected in one call was filtered out (`t not in seen`) in all later calls.
+
+**Fix:** Changed the default to `None` and create a fresh list per call:
+
+```python
+def collect_tags(items, seen=None):
+    if seen is None:
+        seen = []
+```
+
+This keeps the per-call dedup behavior intact (distinct tags in first-seen order) while making each call independent, and preserves the optional `seen` parameter for any caller who wants to pre-seed it. No files under `tests/` were modified.

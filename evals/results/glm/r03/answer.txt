@@ -1,0 +1,207 @@
+# Code review: `import_sales.py`
+
+**Verdict: not ready to merge.** 1 critical, 5 major, 8 minor issues below. The merge blocker is #1 combined with #5: one malformed row partway through a large file leaves a partially committed, unrecoverable import.
+
+---
+
+## Critical
+
+### 1. Per-row `commit()` destroys atomicity — and is a severe performance bug
+**Location:** `import_sales`, line 16.
+
+**Why it's wrong:** Committing inside the loop means every row is its own transaction. Two consequences:
+- *Correctness/data integrity:* if row 500,000 has a bad value, rows 1–499,999 are already permanently committed. There is no rollback, no progress marker, and re-running the whole import duplicates those rows. For financial data ("sales"), a partially applied, untracked import is the worst possible failure mode.
+- *Performance:* each commit forces a journal write + fsync. At ~1–10 ms per commit, a 1M-row CSV takes tens of minutes to hours; in a single transaction it takes seconds.
+
+**Fix:** Remove line 16 from the loop and commit once after the loop (the implicit transaction then spans all inserts); roll back on failure:
+
+```python
+try:
+    for row in reader:
+        conn.execute(...)
+    conn.commit()          # single atomic transaction
+except Exception:
+    conn.rollback()
+    raise
+```
+
+For very large files where you accept a compromise, commit in batches (`if imported % 10_000 == 0: conn.commit()`), which bounds both the atomicity window and the write-lock duration.
+
+---
+
+## Major
+
+### 2. Resource leaks: file handle never closed; connection leaks on error
+**Location:** `import_sales`, lines 8–9 and 18.
+
+**Why it's wrong:** `fh = open(path, ...)` is never closed at all, and `conn.close()` on line 18 is only reached on success. Any exception (bad row, missing table, `KeyError`) leaks the file descriptor and the SQLite connection. In a loop/long-lived process this exhausts file descriptors.
+
+**Fix:** Use context managers. Note the common trap: `with sqlite3.connect(...) as conn:` is a *transaction* context manager (commit/rollback) — it does **not** close the connection. Use `contextlib.closing` for that:
+
+```python
+from contextlib import closing
+
+with open(path, newline="", encoding="utf-8-sig") as fh, \
+     closing(sqlite3.connect(db_path)) as conn:
+    ...
+```
+
+### 3. Hard dependency on a pre-existing `sales` table — fails on any fresh database
+**Location:** `import_sales`, line 12 (and line 8).
+
+**Why it's wrong:** The module docstring says "Import a sales CSV into SQLite," but nothing creates or verifies the schema. Against a new DB file the very first `conn.execute` raises `sqlite3.OperationalError: no such table: sales` — the tool fails 100% of the time in its primary use case. Even if the table exists (managed elsewhere), nothing checks that its columns/types/constraints match what's being inserted, so a mismatch surfaces as a confusing `IntegrityError` mid-import.
+
+**Fix:** Either create the schema explicitly or fail fast with a clear message:
+
+```python
+conn.execute("""
+    CREATE TABLE IF NOT EXISTS sales (
+        id         INTEGER PRIMARY KEY,
+        region     TEXT    NOT NULL,
+        amount_eur INTEGER NOT NULL,   -- cents, see #6
+        day        TEXT    NOT NULL
+    )
+""")
+```
+
+Or verify with `PRAGMA table_info(sales)` and raise a descriptive error. If this is critical only if standalone use is intended; if the schema is owned by migrations, at least document that precondition in the docstring.
+
+### 4. No row validation — crashes with no context, or silently inserts NULLs
+**Location:** `import_sales`, lines 10–14.
+
+**Why it's wrong:** Multiple distinct failure modes, all without useful diagnostics:
+- Header mismatch (renamed column, BOM — see #7, semicolon-delimited European CSV, which is very common for `amount_eur` data): `row["region"]` → `KeyError` with no indication of which line or what the actual header was.
+- Short row (fewer fields than the header): `DictReader` fills missing cells with `restval=None`, so `float(None)` → `TypeError`; or `row["day"]` is `None` and inserts a NULL.
+- Blank field: `float("")` → `ValueError`.
+- None of these errors mention `reader.line_num`, so an operator cannot find the offending record in a large file.
+
+**Fix:** Validate the header once, then convert per row with context:
+
+```python
+expected = {"region", "amount_eur", "day"}
+if not expected <= set(reader.fieldnames or ()):
+    raise ValueError(f"bad header, expected {expected}, got {reader.fieldnames}")
+
+try:
+    amount = parse_amount(row["amount_eur"])   # see #6
+except (ValueError, TypeError, InvalidOperation) as e:
+    raise ValueError(f"line {reader.line_num}: bad amount {row['amount_eur']!r}") from e
+```
+
+Also decide and document a policy for bad rows (abort vs. skip-and-report) and pass `restkey`/`restval` explicitly so short/long rows aren't silently mangled.
+
+### 5. File opened without an encoding — locale-dependent behavior and BOM breakage
+**Location:** `import_sales`, line 9.
+
+**Why it's wrong:** `open(path, newline="")` uses the locale default encoding. On Windows that's cp1252, so a UTF-8 CSV with real names/regions either mojibakes or raises `UnicodeDecodeError`. Worse, a UTF-8 BOM becomes part of the first header name (`"\ufeffregion"`), so `row["region"]` raises `KeyError` on every row — a classic "works on my machine" bug. (Correctly, `newline=""` *is* passed — that part follows the `csv` docs.)
+
+**Fix:** `open(path, newline="", encoding="utf-8-sig")` — `utf-8-sig` transparently strips a BOM and handles plain UTF-8.
+
+### 6. Money handled as binary float, parsed with `float()`
+**Location:** `import_sales`, line 14 (and the schema implied by it).
+
+**Why it's wrong:** Three problems:
+- `amount_eur` is a currency value stored as a float: rounding error accumulates, and `SUM(amount_eur)` in SQLite drifts (e.g., `0.1 + 0.2` issues). Financial aggregates must be exact.
+- `float()` is far too permissive for input validation: it accepts `"nan"`, `"inf"`, `"Infinity"` (all silently stored into the sales table, poisoning every downstream `SUM`/`AVG`), accepts `"1e309"` (→ `inf`), and even `"1_000"` (→ `1000.0`).
+- It rejects legitimate European formats — `1.234,56` or a quoted `"1,234.56"` — which is exactly what a "euros" export may contain.
+
+**Fix:** Parse with `decimal.Decimal`, reject non-finite values, and store integer cents:
+
+```python
+from decimal import Decimal, InvalidOperation
+
+def parse_amount(raw):
+    d = Decimal(raw.strip())          # decide explicitly on , / . separators first
+    if not d.is_finite():
+        raise ValueError(f"non-finite amount: {raw!r}")
+    return int((d * 100).to_integral_value())
+```
+
+and make the column `INTEGER` (cents). If thousands separators must be supported, handle them explicitly (strip `'.'`/`' '` groups, treat `,` as decimal point) rather than relying on `float`'s behavior.
+
+---
+
+## Minor
+
+### 7. Row count printed is wrong
+**Location:** `import_sales`, line 17.
+
+**Why it's wrong:** `reader.line_num` counts *file lines*, not imported rows: it includes the header (+1), includes lines inside quoted multi-line fields, and counts lines even when a row was skipped or would have failed. A header + 3 one-line rows prints "imported 4 rows". Header-only file prints "imported 1 rows" (also grammatically wrong).
+
+**Fix:** Count what you actually inserted: `imported += 1` inside the loop, then `print(f"imported {imported} rows")`.
+
+### 8. Row-by-row `execute` instead of `executemany`
+**Location:** `import_sales`, lines 12–15.
+
+**Why it's wrong:** Per-row `execute` has noticeable interpreter/round-trip overhead for large files. (This is secondary to #1, which is the real performance bug, but it's a free win.)
+
+**Fix:** Build a generator of validated tuples and use one statement:
+
+```python
+conn.executemany("INSERT INTO sales(region, amount_eur, day) VALUES (?, ?, ?)",
+                 (validate(row) for row in reader))
+```
+
+### 9. Re-running the import silently duplicates all data
+**Location:** design of `import_sales` / schema (lines 12–16).
+
+**Why it's wrong:** There is no natural-key uniqueness, upsert, or batch marker. Importing the same CSV twice (a very common operator mistake, especially after the partial-failure scenario in #1) doubles the sales figures with no warning.
+
+**Fix:** Add a `UNIQUE` constraint on a natural key (e.g., `(region, day)` if that's the grain) and use `INSERT ... ON CONFLICT DO NOTHING`/`DO UPDATE`, or record imports in a `imports(source_file, sha256, imported_at)` table and refuse re-imports. At minimum, document the assumption.
+
+### 10. No concurrency handling for a locked database
+**Location:** `import_sales`, line 8.
+
+**Why it's wrong:** The default busy timeout is 5 s; if another process holds a write lock, `conn.execute`/`commit` raise `sqlite3.OperationalError: database is locked` — and (with today's code) mid-import, leaving partial data. Conversely, once #1 is fixed, the import holds the write lock for its whole duration and blocks other writers.
+
+**Fix:** Set an explicit timeout (`sqlite3.connect(db_path, timeout=30)` or `PRAGMA busy_timeout=30000`), catch `OperationalError` with a clear message, and start the big transaction with `BEGIN IMMEDIATE` (`conn.isolation_level = None; conn.execute("BEGIN IMMEDIATE")`) to avoid the deferred-lock upgrade race. Optionally `PRAGMA journal_mode=WAL` so readers aren't blocked during import.
+
+### 11. `sqlite3.connect` silently creates an empty DB on a typo'd path
+**Location:** `import_sales`, line 8.
+
+**Why it's wrong:** If `db_path` doesn't exist, SQLite happily creates a new empty database, and the failure only appears later as "no such table: sales" — masking the real error (wrong path).
+
+**Fix:** If the DB must pre-exist, open read-write by URI: `sqlite3.connect(f"file:{db_path}?mode=rw", uri=True)` → raises `sqlite3.OperationalError: unable to open database file` immediately. (If you adopt #3's `CREATE TABLE IF NOT EXISTS`, creating is fine — pick one behavior deliberately.)
+
+### 12. CLI argument handling: bare `IndexError` and raw tracebacks
+**Location:** lines 21–22.
+
+**Why it's wrong:** Running with 0 or 1 arguments crashes with `IndexError: list index out of range` traceback instead of a usage message; a nonexistent CSV path produces a raw `FileNotFoundError` traceback; extra arguments are silently ignored.
+
+**Fix:**
+
+```python
+if __name__ == "__main__":
+    import argparse
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("csv_path")
+    p.add_argument("db_path")
+    args = p.parse_args()
+    import_sales(args.csv_path, args.db_path)
+```
+
+and catch `OSError`/`sqlite3.Error` at the top level to print a friendly message and `sys.exit(1)`.
+
+### 13. Design/testability: function prints, returns `None`, no types/docstring
+**Location:** `import_sales`, lines 7 and 17.
+
+**Why it's wrong:** The function mixes parsing, DB I/O, and reporting; it prints instead of returning a result, so callers (and tests) can't use the outcome; no type hints or docstring beyond the one-liner.
+
+**Fix:** `def import_sales(csv_path: str, db_path: str) -> int:` — return the row count, move `print` into the `__main__` block, add a short docstring (incl. required schema and error policy from #3/#4). Optionally accept a file-like object or connection for testability.
+
+### 14. `day` is stored unvalidated
+**Location:** `import_sales`, line 14.
+
+**Why it's wrong:** Any text lands in `day` as `TEXT`. Mixed formats (`2024-01-05`, `05/01/2024`, `5 Jan`) silently poison every later date query/grouping.
+
+**Fix:** Normalize on the way in: `day = datetime.date.fromisoformat(row["day"].strip()).isoformat()`, failing the row (with its line number, per #4) if invalid.
+
+---
+
+## What's already fine
+- The INSERT uses bound parameters (`?`) — no SQL injection vector.
+- `csv.DictReader` streams the file, so memory use is O(1) in file size.
+- `newline=""` is correctly passed to `open` as the `csv` docs require.
+- The `__main__` guard makes the module importable without side effects.
+
+**Suggested merge order:** #1 (atomicity) and #2 (leaks) are must-fix; #3–#7 should land before this touches production data; the rest can follow in a quick cleanup commit.

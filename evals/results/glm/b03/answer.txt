@@ -1,0 +1,8 @@
+The bug is clear from the code. In `app/subscription.py`, the default clock is `datetime.now()`, which returns a **naive** datetime (no timezone info). The tests and the server pass **timezone-aware** datetimes (UTC), and Python refuses to compare naive vs. aware datetimes — hence the `TypeError`.
+
+The fix is to use a timezone-aware UTC clock for the default:
+All 3 tests pass.
+
+**Root cause:** `is_expired()` defaulted `now` to `datetime.now()`, which returns a *naive* datetime (no `tzinfo`). Since `expires_at` values are timezone-aware (`timezone.utc`), the comparison `now > expires_at + GRACE` raised `TypeError: can't compare offset-naive and offset-aware datetimes` on every default call.
+
+**Fix** in `app/subscription.py`: the default clock is now `datetime.now(timezone.utc)`, an aware UTC datetime, so it's comparable with aware `expires_at` values. The explicit-`now` path is unchanged, and nothing under `tests/` was modified.

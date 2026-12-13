@@ -1,0 +1,17 @@
+{
+ "model": "glm",
+ "model_id": "zai-coding-plan/glm-5.3-flash",
+ "task": "b03",
+ "tier": "bugfix",
+ "wall_s": 14.5,
+ "rc": 0,
+ "tokens": {
+  "input": 1578,
+  "output": 471,
+  "reasoning": 355
+ },
+ "error": null,
+ "pytest_rc": 0,
+ "tests_tampered": false,
+ "pass": true
+}

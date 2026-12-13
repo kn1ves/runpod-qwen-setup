@@ -1,0 +1,31 @@
+{
+ "planted": [
+  {
+   "id": "P1",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P2",
+   "found": true,
+   "sound": true
+  },
+  {
+   "id": "P3",
+   "found": true,
+   "sound": true
+  }
+ ],
+ "quality": 5,
+ "false_positives": [
+  {
+   "claim": "wrap count + page read in one transaction (`with conn:` / explicit BEGIN) so they see a consistent snapshot",
+   "why": "Half-wrong fix: in Python's sqlite3, `with conn:` only commits/rolls back on exit and never issues BEGIN; plain SELECTs run in autocommit mode, so the two reads would still see separate snapshots. Only the explicit BEGIN alternative actually works."
+  },
+  {
+   "claim": "Fix: `ORDER BY created_at DESC, id`",
+   "why": "Minor: the original query sorts ascending, so the proposed fix silently reverses the sort order while fixing stability. The tiebreaker advice itself is correct; the DESC is an unflagged behaviour change."
+  }
+ ],
+ "judge_wall_s": 229.2
+}
