@@ -72,11 +72,13 @@ previous pod].
 
 ## 3. What is running
 
-Basalt v0.7.3, **native** profile, up since 2026-12-13 [measured]: `http://127.0.0.1:8080/v1`, model
-id `qwen4-35b-a3b-nvfp4`, ctx 131072, kv int8, ple-io ram, api-key on. tmux session `basalt`; server
-log `~/basalt.log`; engine log `~/.cache/basalt/2b6e2668d86e1b56/engine.log`. Loaded in 7.4 s (cuda0
-19.1 GiB, n-gram table 10.7 GiB in RAM); idle VRAM 21.3/32.6 GiB, RAM anon ~25 GB, pool=26 workers.
-OpenCode's default model (`~/.config/opencode/opencode.json`) is `basalt/qwen4-35b-a3b-nvfp4`: a new
+Basalt v0.7.3, **native** profile, up as of 2026-12-13 [measured]: `http://127.0.0.1:8080/v1`, model
+id `qwen4-35b-a3b-nvfp4`, **ctx 1048576** (the model's full window; see the sweep in §5), kv int8,
+ple-io ram, api-key on. tmux session `basalt`; server
+log `~/basalt.log`; engine log `~/.cache/basalt/2b6e2668d86e1b56/engine.log`. Loaded in ~9 s (cuda0
+19.1 GiB, n-gram table 10.7 GiB in RAM); idle VRAM 21.3/32.6 GiB, RAM anon ~33 GB, pool=26 workers.
+OpenCode's default model (`~/.config/opencode/opencode.json`) is `basalt/qwen4-35b-a3b-nvfp4`, with
+`limit.context` 1048576 to match the engine: a new
 `opencode` session runs on Qwen, verified by having it create a file and run `cat` in
 `~/repos/scratch` [measured]. Day to day: `make status` / `make restart` / `make logs`.
 
@@ -119,7 +121,24 @@ to the rows with a ~14 GB/s host link (PCIe 3.0 x16 or 4.0 x8). Among PCIe 4.0 x
 Zen 5 CPUs match 5.0 x16 and the Zen 3 one is slower: Basalt gives the CPU a share of the prompt's
 experts (60% by default) [doc], so the CPU counts.
 
-**Our numbers:** none yet.
+**Our numbers**, all [measured 2026-12-13, v0.7.3, native, 575 W]:
+
+- Shakedown single runs: decode ~400 tok/s (512-tok story, thinking off, drafts 56–72% accepted);
+  478–480 tok/s on short tool turns at effort `high`; prompt read 36.4K tok/s on a fresh 28.8K prompt.
+- **The context sweep** (`needle.py`, three codes, fill 0.9/0.99; `--max-context` raised per rung):
+
+  | window filled to | prompt read | decode, window full | expert hit | VRAM at full pool |
+  |---|---|---|---|---|
+  | 237K | 33,122 tok/s | 404 tok/s | 100% | — |
+  | 473K | 28,937 | 354 | 100% | — |
+  | 709K | 25,823 | 336 | 100% | — |
+  | 944K | 23,363 | 284 | 99.9% | 31.3 GiB |
+  | 1,041K (99% of full) | 21,924 | 266 | 98.8%, pcie 0% | 31.3 GiB, 1.3 GiB free |
+
+  No eviction cliff anywhere: unlike the video's 5060 Ti (experts 6,833 → 667 by 890K), every
+  expert stays in VRAM to 99% of the full window. The decay above is attention over the context
+  itself. Parking a ~1M-token conversation costs ~18 GB of RAM anon (33 → 51.6 GB across the big
+  needles) — fine within the 131 GiB cgroup limit.
 
 ## 6. Decisions
 
@@ -130,7 +149,7 @@ experts (60% by default) [doc], so the CPU counts.
 | Quant | the Strata pod's "UD-IQ4_XS" does not apply | Basalt reads `.basalt` packs, not Unsloth GGUFs, for this model [doc] |
 | KV cache | int8 | upstream's recommendation; fp16 is the default, nvfp4 costs quality [doc] |
 | n-gram table | `--ple-io ram` | locks 10.73 GiB and reads rows faster [doc]; the pod and the home PC have the RAM |
-| Context | 131072 | matches OpenCode's compaction window; the KV pool grows with use |
+| Context | 1048576 | [measured 2026-12-13, was 131072] the full window is free on the 32 GB card: the sweep in §5 shows no expert eviction to 99% fill; KV pool is elastic. The community bench preset (66661) is unaffected — but `make bench` standard passes `--max-context $CONTEXT`, so its rows will be at 1M, not comparable to community rows; decide before phase 8 |
 | Drafter | the default (DFlash 2 on one card) | fastest on structured output, a little slower on prose than MTP [doc] |
 | Reasoning effort | `high` | pinned for OpenCode; valid on both engines |
 | Sampling | the pack's defaults | temperature 1.0, top-p 0.95, top-k 20 [doc], as before |
@@ -194,6 +213,11 @@ experts (60% by default) [doc], so the CPU counts.
     said.
 13. `--list-flags` prints one flag per line, already lowercase with leading dashes, so the launch
     gate's loose match works [measured] — this closes 8c-a.
+14. The API refuses `prompt_tokens + max_tokens > context` with a clean HTTP 400 ("requests are never
+    truncated"); `--fit-max-tokens` (or config `"fit-max-tokens": true`) is the opt-in shorten-it
+    flag [measured — a needle at fill 1.0 overshoots the window and 400s; use fill <= 0.99 there].
+15. `make stop` ran clean on the first try (server gone, "GPU holds 2 MiB"); `status.sh` and
+    `needle.py` also passed their first runs [measured].
 
 **8c. Unverified points in the scripts.** Each is the first thing to check in the step that uses it:
 
@@ -229,7 +253,7 @@ shakedown/stop/status scripts were still awaiting their first run as of this lin
 | `05-launch.sh` | ran clean on the pod: the flag gate passed against `list-flags.txt`, loaded in 7.4 s, READY after 20 s [measured] |
 | `06-shakedown.sh` | ran clean end to end: 6/6 PASS on the first try [measured] |
 | `07-bench.sh` | flags from the v0.7.3 diagnostics table [doc]; not run |
-| `stop.sh` | not yet run (the first `make stop` / `make restart` tests it; `status.sh` ran clean [measured]) |
+| `stop.sh` | ran clean on the pod: server gone, "GPU holds 2 MiB" [measured] (as were `status.sh` and `needle.py`, six sizes) |
 | `needle.py` | written blind; not run |
 
 When a script breaks on the pod, fix the script and commit the fix, so that `make all` stays a true
@@ -240,8 +264,10 @@ description of the setup.
 In order. `[check]` only reads; `[action]` changes something. Record results in §2–§5 and promote
 labels as you go. If time runs short, the earlier phases matter more.
 
-> **Progress 2026-12-13:** phases 1–5 done [measured] (§2–§5); phase 7's file+shell test done, the
-> "one small real task" remains; phases 6 and 8–12 open.
+> **Progress 2026-12-13:** phases 1–5 and 7's file+shell test done [measured] (§2–§5); the **native
+> half of phase 9 done**: the context sweep to the full 1,048,576 window passed with no expert
+> eviction (§5), and CONTEXT is now 1048576. Open: phase 6 (idempotency), 7's "one small real task",
+> phase 8 (benches — stop the server first), phase 9's emu16 half, phases 10–12.
 
 **0. Before the session** (the user, at pod creation) — [action] a template on Ubuntu 24.04 with
 CUDA 13.2; disk >= 80 GB; no public ports, SSH only; this branch on the pod.
